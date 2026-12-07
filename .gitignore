@@ -1,0 +1,19 @@
+# Local runtime logs, live policies, DNS cache, API keys & layout state
+logs/
+*.jsonl
+*.csv
+data/policy.json
+data/dns-history.json
+data/forensics-layout.json
+data/raw/
+vt-config.json
+
+# Staged/backup build artifacts & editor temp files
+bin/*.old
+bin/*.pdb
+bin/*.vshost.*
+*.tmp
+*.bak
+.vs/
+Thumbs.db
+Desktop.ini
