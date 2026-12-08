@@ -8,10 +8,12 @@
 [![Engine](https://img.shields.io/badge/Engine-Native%20x64%20C%23%20%7C%20WPF%20%7C%20WFP-blue.svg)](build.ps1)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20%7C%20Server-lightgrey.svg)](https://microsoft.com/windows)
 [![Offline](https://img.shields.io/badge/GeoIP%20%26%20Forensics-100%25%20Local%20Offline-brightgreen.svg)](#core-capabilities--enforcement-matrix)
-[![License](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
+[![License: Free Non-Commercial](https://img.shields.io/badge/License-Free%20Non--Commercial-red.svg)](LICENSE)
 [![Status: Production](https://img.shields.io/badge/Status-Production%20Ready-brightgreen.svg)]()
 
 **WinSecurePC** (`v1.2.9`) is a standalone, zero-cloud-dependency kernel firewall, real-time socket telemetry monitor, and endpoint process forensics suite for **Windows 11, 10, and Windows Server (2019/2022/2025)**. It enforces FVEY-aware regional and TLD perimeter blocking via Windows Filtering Platform (`fwpuclnt.dll`) while giving defenders read-only visibility into active sockets, TLS X.509 certificates, Blue Team flow logs, and interactive process execution graphs.
+
+> **Non-Commercial Use Only:** Provided free of charge strictly for personal, educational, academic research, and internal non-commercial defensive operations under the [CROW INNOVATIONS Non-Commercial Software License](LICENSE). Commercial use, paid consulting, MSSP deployment, or commercial redistribution is prohibited without prior written approval.
 
 ---
 
@@ -72,6 +74,10 @@
 
 ---
 
-## 📄 License
+## 📄 License & Non-Commercial Terms
 
-Released under the [CROW INNOVATIONS Non-Commercial Software License](LICENSE) — free for personal, educational, research, and internal defensive use (commercial distribution or MSSP resale requires prior written approval). Maintained by [CROW Innovations](https://github.com/CROWInnovations).
+Licensed under the **[CROW INNOVATIONS Non-Commercial Software License](LICENSE)**:
+* **Permitted (Free Non-Commercial Applications):** Personal endpoint defense, educational use, academic/security research, and internal non-commercial defensive or forensic operations.
+* **Prohibited Without Written Approval:** Commercial products/services, paid consulting engagements, Managed Security Service Provider (MSSP) offerings, fee-based training, resale, or commercial redistribution.
+
+For commercial licensing inquiries, visit [CROW Innovations](https://crowinnovations.com). Maintained by [CROW Innovations](https://github.com/CROWInnovations).
