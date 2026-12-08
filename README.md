@@ -1,60 +1,50 @@
-<div align="center">
+<p align="center">
+  <img src="assets/winsecurepc_banner.png" alt="WinSecurePC - Kernel WFP Firewall, Live Socket Telemetry & Process Forensics" width="100%">
+</p>
 
-<a href="https://crowinnovations.com/tools.html" target="_blank" rel="noopener noreferrer">
-  <img src="assets/CROW_Logo-NoWords_Transparent_Glow-NoBackground.png" alt="CROW Innovations Logo" width="220" />
-</a>
+# WinSecurePC 🛡️
+### Enterprise-Grade Windows Kernel WFP Firewall, Live Socket Telemetry & Endpoint Process Forensics Suite
 
-# 🛡️ CROW INNOVATIONS WinSecurePC — Endpoint Firewall & Process Forensics Suite
+[![Engine](https://img.shields.io/badge/Engine-Native%20x64%20C%23%20%7C%20WPF%20%7C%20WFP-blue.svg)](build.ps1)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20%7C%20Server-lightgrey.svg)](https://microsoft.com/windows)
+[![Offline](https://img.shields.io/badge/GeoIP%20%26%20Forensics-100%25%20Local%20Offline-brightgreen.svg)](#core-capabilities--enforcement-matrix)
+[![License](https://img.shields.io/badge/License-Non--Commercial-blue.svg)](LICENSE)
+[![Status: Production](https://img.shields.io/badge/Status-Production%20Ready-brightgreen.svg)]()
 
-**Developed by [CROW INNOVATIONS](https://crowinnovations.com) — Cyber Research in Offensive Warfare | [Community Tools](https://crowinnovations.com/tools.html)**
-
-<img src="assets/winsecurepc_banner.png" alt="CROW INNOVATIONS WinSecurePC Firewall & Forensics Banner" width="100%" />
-
-<br />
-
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20%7C%20Server-0284c7?style=for-the-badge&logo=windows)](https://microsoft.com)
-[![Engine](https://img.shields.io/badge/Engine-Native%20x64%20WPF%20%2B%20Kernel%20WFP-0d9488?style=for-the-badge)](#capabilities-for-threat-hunters--defenders)
-[![Posture](https://img.shields.io/badge/GeoIP%20%26%20Forensics-100%25%20Local%20Offline-059669?style=for-the-badge)](#capabilities-for-threat-hunters--defenders)
-[![License](https://img.shields.io/badge/License-Free%20Non--Commercial%20(CROW%20INNOVATIONS)-ff2a3d?style=for-the-badge)](LICENSE)
-
-</div>
+**WinSecurePC** (`v1.2.9`) is a standalone, zero-cloud-dependency kernel firewall, real-time socket telemetry monitor, and endpoint process forensics suite for **Windows 11, 10, and Windows Server (2019/2022/2025)**. It enforces FVEY-aware regional and TLD perimeter blocking via Windows Filtering Platform (`fwpuclnt.dll`) while giving defenders read-only visibility into active sockets, TLS X.509 certificates, Blue Team flow logs, and interactive process execution graphs.
 
 ---
 
-**CROW INNOVATIONS WinSecurePC** (`v1.2.5`) is a standalone, zero-cloud-dependency Windows kernel firewall, real-time socket telemetry monitor, and endpoint process forensics workstation for Windows 10, Windows 11, and Windows Server. Powered natively by 64-bit C# / WPF, Windows Filtering Platform (`fwpuclnt.dll`), Windows Defender Firewall (`HNetCfg.FwPolicy2`), and a bundled offline RIR GeoIP engine (`143,841` IPv4 and `69,539` IPv6 supernet intervals across `239` countries and territories), it enforces FVEY-aware regional and TLD perimeter blocking while giving Threat Hunters and Blue Teams open read-only visibility into live connections, TLS X.509 certificate chains, historical flow logs, and interactive process-to-network forensic flow graphs. Built by **[CROW INNOVATIONS](https://crowinnovations.com)** (*Cyber Research in Offensive Warfare*). **Free for non-commercial use; commercial use is prohibited without prior written approval from CROW INNOVATIONS.**
+## 🛡️ Core Capabilities & Enforcement Matrix
+
+| Subsystem | Function | What It Monitors & Enforces | Operational Mode |
+| :--- | :--- | :--- | :--- |
+| **Kernel WFP & GeoIP Engine** | Perimeter Firewall | `143,841` IPv4 & `69,539` IPv6 offline RIR spans across `239` countries/territories + high-risk TLDs | Kernel `fwpuclnt.dll` + Defender Firewall (`HNetCfg.FwPolicy2`) |
+| **Live Socket & TLS Inspector** | Active Flow Telemetry | Real-time TCP/UDP PID attribution, interface RX/TX rates, local OpenSSL / `X509Chain` handshakes | Flicker-Free Sortable Deck + Quick Block (`IP`, `CIDR`, `Range`, `Domain`) |
+| **Process Forensics & Flow Graph** | Endpoint Triage | `PID`/`PPID` lineage, Authenticode, SHA-256, Prefetch/UserAssist runs, registry & browser ad-frame attribution | Collapsible/Resizable Flow Graph + VirusTotal Hash/Upload Triage |
+| **Blue Team Log Scanner** | Historical Audit | Date/time windows, services (`HTTPS`, `DNS`, `SSH`, `SMB`, `RDP`), destination CIDRs, domains, verdicts | Pinnable Multi-Criteria Filter Bar + CSV Audit Export |
+| **Minimized Desktop HUD Banner** | Live Alert Beacon | Always-on-Top movable bar (`FW`, `Active`, `Out`, `In`) + single System Tray shield icon | Flashes **Crimson** on outbound blocks & **Amber** on inbound blocks |
+| **Admin Privilege Guard** | Access Control | Open read-only telemetry and forensics for standard accounts; `CredUI` / split-token Admin SID gate | Required for Policy Changes, Rule Edits, Log Clearing & Guard Exit |
 
 ---
 
-## 🖥️ Interactive Firewall & Forensic Console
+## 🖥️ Console Preview
 
-<div align="center">
-  <img src="screenshots/02-expanded-live-connections.png" alt="WinSecurePC Live Connections & Telemetry Console" width="100%" />
-</div>
+<p align="center">
+  <img src="screenshots/02-expanded-live-connections.png" alt="WinSecurePC Live Connections & Telemetry Console" width="100%">
+</p>
 
-<br />
+<p align="center">
+  <img src="screenshots/11-expanded-forensics.png" alt="WinSecurePC Endpoint Process Forensics & Execution Flow Graph" width="100%">
+</p>
 
-<div align="center">
-  <img src="screenshots/11-expanded-forensics.png" alt="WinSecurePC Endpoint Process Forensics & Execution Flow Graph" width="100%" />
-</div>
+<p align="center">
+  <img src="screenshots/12-expanded-about-crow.png" alt="WinSecurePC About & Architecture Overview" width="100%">
+</p>
 
-<br />
-
-<div align="center">
-  <img src="screenshots/15-flowgraph-collapsed-leg-photo.png" alt="Focused Collapsible & Resizable Forensic Flow Graph Export" width="84%" />
-  <br /><br />
-  <img src="screenshots/01-compact-securepc-banner.png" alt="Minimal Always-on-Top Single-Row Desktop HUD Banner" width="72%" />
-</div>
-
----
-
-## 🎯 Capabilities for Threat Hunters & Defenders
-
-- **Kernel WFP & Defender Firewall GeoIP / TLD Enforcement:** Compiles coalesced IPv4/IPv6 supernet filters directly into Windows Filtering Platform (`WinSecurePCService`) with default blocking for high-risk regions and disallowed TLDs while tracking FVEY & US Territory traffic without false-positive disruption. Supports custom country/TLD policies, one-click **Quick Block** (`IP`, `IP Range`, `IPv4/IPv6 CIDR`, `Domain`), and 15-minute temporary exemptions.
-- **Privilege-Separated Operations (Read-Only Viewing + Admin-Gated Policy Changes):** Standard users can inspect live sockets, blocked perimeter drops, TLS certificates, Blue Team logs, and endpoint forensics without elevation; any rule mutation, log clearing, or guard shutdown requires Windows Administrator credential verification (`CredUI` / split-token Administrator SID validation).
-- **Card-Deck Traffic Console & Pinnable Blue Team Log Scanner:** Organizes **Live Connections**, **Blocked**, and **Logging** in a flicker-free, sortable card deck with auto-sizing columns and multi-criteria forensic log filtering across date/time windows, services (`HTTPS`, `DNS`, `SSH`, `SMB`, `RDP`), destination CIDRs, domains, PIDs, verdicts, and CSV export.
-- **Interactive Process Forensics & Collapsible Execution Flow Graph:** Automatically correlates any active or blocked process (`PID` / `PPID`), binary path, command line, Authenticode signature, SHA-256 digest, install provenance (date, time, installing account), Windows Prefetch/UserAssist run counts, registry persistence, and browser URL / ad-iframe attribution (`crid`, impression/sync IDs, SafeFrame containers). Includes movable magnetic-snap workspace cards, resizable graph nodes, per-leg chain collapse (`−`) with right-click parent expansion, full-detail card popups, and single-click **Save Photo** graph export.
-- **Live TLS X.509 Certificate Inspector & VirusTotal Binary Triage:** Validates remote TLS endpoints via local OpenSSL / `X509Chain` handshake inspection (issuer CA, validity window, SANs, SHA-256 fingerprint) and provides integrated **VirusTotal Analyze** SHA-256 lookup and binary upload reporting.
-- **Minimal Single-Row Always-on-Top HUD Banner:** Collapses on demand into a compact, draggable single-row desktop banner displaying the shield status icon, `Active` / `OUT` / `IN` counters, active network interface with local IP and real-time `↓ RX` / `↑ TX` throughput, and instant `Expand` restoration.
+<p align="center">
+  <img src="screenshots/01-compact-securepc-banner.png" alt="Minimized Always-on-Top Desktop HUD Banner" width="46%">
+</p>
 
 ---
 
@@ -64,16 +54,24 @@
 # 1. Compile native x64 Core DLL, Windows Service, WPF Desktop Console & Self-Tests
 .\build.ps1
 
-# 2. (Optional · Administrator PowerShell) Install auto-start WFP background service & tray launcher
+# 2. (Optional · Administrator PowerShell) Install auto-start WFP background service & tray guard
 .\scripts\install-service.ps1
 
-# 3. Launch Desktop Console (or pass --banner to start in minimal single-row HUD mode)
+# 3. Launch WinSecurePC Console
 .\bin\WinSecurePC.exe
 ```
 
 ---
 
-## 📜 License & Commercial Use Policy
+## 🔒 Enterprise Stability & Security Guarantees
 
-Released under the **[CROW INNOVATIONS Non-Commercial Software License](LICENSE)**.  
-This software is provided **free of charge** for personal, educational, research, and internal defensive/threat-hunting use. **Commercial use, resale, paid consulting distribution, Managed Security Service Provider (MSSP) deployment, or integration into commercial products/services is strictly prohibited without prior written approval from [CROW INNOVATIONS](https://crowinnovations.com).**
+* **100% Local Offline Engine:** Bundled binary RIR GeoIP database (`data/geoip.bin`) and forensic analyzers run locally with zero cloud dependencies or external telemetry.
+* **Core OS & FVEY Continuity:** Cumulative Windows Updates, local LAN (`RFC1918`), and FVEY / US Territory services remain operational without false-positive disruption.
+* **Privilege-Separated Operations:** Standard users retain full read-only visibility into sockets, logs, and forensics while policy changes require Windows Administrator verification.
+* **Clean Fail-Safe & Rollback:** Supports 15-minute temporary allowlist exemptions, monitor-only windows, and complete service/filter removal via `.\scripts\uninstall-service.ps1`.
+
+---
+
+## 📄 License
+
+Released under the [CROW INNOVATIONS Non-Commercial Software License](LICENSE) — free for personal, educational, research, and internal defensive use (commercial distribution or MSSP resale requires prior written approval). Maintained by [CROW Innovations](https://github.com/CROWInnovations).

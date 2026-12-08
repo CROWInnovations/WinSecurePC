@@ -11,26 +11,34 @@ namespace WinSecurePC.Widget
 {
     public static class WidgetTheme
     {
-        public static readonly SolidColorBrush BrushWindowBg = Frozen(10, 15, 26);
-        public static readonly SolidColorBrush BrushHeaderBg = Frozen(14, 22, 38);
-        public static readonly SolidColorBrush BrushCardBg = Frozen(17, 26, 44);
-        public static readonly SolidColorBrush BrushCardAltBg = Frozen(21, 32, 54);
-        public static readonly SolidColorBrush BrushInputBg = Frozen(12, 19, 33);
-        public static readonly SolidColorBrush BrushRowAltBg = Frozen(14, 22, 37);
-        public static readonly SolidColorBrush BrushRowSelectBg = Frozen(28, 52, 88);
-        public static readonly SolidColorBrush BrushBorder = Frozen(32, 48, 76);
-        public static readonly SolidColorBrush BrushBorderBright = Frozen(52, 78, 120);
+        // WinSentinel Obsidian & Cyber-Emerald Theme Palette
+        public static readonly SolidColorBrush BrushWindowBg = Frozen(7, 11, 18);
+        public static readonly SolidColorBrush BrushHeaderBg = Frozen(11, 17, 27);
+        public static readonly SolidColorBrush BrushCardBg = Frozen(14, 22, 34);
+        public static readonly SolidColorBrush BrushCardAltBg = Frozen(18, 29, 44);
+        public static readonly SolidColorBrush BrushInputBg = Frozen(9, 15, 24);
+        public static readonly SolidColorBrush BrushRowAltBg = Frozen(12, 19, 30);
+        public static readonly SolidColorBrush BrushRowSelectBg = Frozen(16, 56, 46);
+        public static readonly SolidColorBrush BrushBorder = Frozen(26, 46, 56);
+        public static readonly SolidColorBrush BrushBorderBright = Frozen(32, 108, 78);
 
-        public static readonly SolidColorBrush BrushTextPrimary = Frozen(241, 245, 249);
-        public static readonly SolidColorBrush BrushTextSecondary = Frozen(148, 163, 184);
-        public static readonly SolidColorBrush BrushTextMuted = Frozen(100, 116, 139);
+        public static readonly SolidColorBrush BrushTextPrimary = Frozen(243, 247, 250);
+        public static readonly SolidColorBrush BrushTextSecondary = Frozen(154, 170, 188);
+        public static readonly SolidColorBrush BrushTextMuted = Frozen(104, 122, 142);
 
-        public static readonly SolidColorBrush BrushEmerald = Frozen(16, 185, 129);
-        public static readonly SolidColorBrush BrushEmeraldDim = FrozenAlpha(35, 16, 185, 129);
+        public static readonly SolidColorBrush BrushEmerald = Frozen(0, 224, 112);
+        public static readonly SolidColorBrush BrushEmeraldDim = FrozenAlpha(40, 0, 224, 112);
         public static readonly SolidColorBrush BrushCrimson = Frozen(244, 63, 94);
-        public static readonly SolidColorBrush BrushCrimsonDim = FrozenAlpha(42, 244, 63, 94);
+        public static readonly SolidColorBrush BrushCrimsonBright = Frozen(255, 86, 114);
+        public static readonly SolidColorBrush BrushCrimsonDim = FrozenAlpha(44, 244, 63, 94);
+        public static readonly SolidColorBrush BrushCrimsonFlashFill = FrozenAlpha(228, 244, 63, 94);
+        public static readonly SolidColorBrush BrushBannerCrimsonTintBg = Frozen(38, 10, 18);
         public static readonly SolidColorBrush BrushAmber = Frozen(245, 158, 11);
-        public static readonly SolidColorBrush BrushAmberDim = FrozenAlpha(42, 245, 158, 11);
+        public static readonly SolidColorBrush BrushAmberBright = Frozen(252, 200, 38);
+        public static readonly SolidColorBrush BrushAmberDim = FrozenAlpha(44, 245, 158, 11);
+        public static readonly SolidColorBrush BrushAmberFlashFill = FrozenAlpha(232, 245, 158, 11);
+        public static readonly SolidColorBrush BrushBannerAmberTintBg = Frozen(38, 23, 7);
+        public static readonly SolidColorBrush BrushFlashDarkText = Frozen(8, 12, 18);
         public static readonly SolidColorBrush BrushCyan = Frozen(56, 189, 248);
         public static readonly SolidColorBrush BrushCyanDim = FrozenAlpha(35, 56, 189, 248);
 
@@ -121,7 +129,7 @@ namespace WinSecurePC.Widget
             tmpl.VisualTree = borderFactory;
 
             Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(Border.BorderBrushProperty, BrushCyan, "Bd"));
+            hover.Setters.Add(new Setter(Border.BorderBrushProperty, BrushEmerald, "Bd"));
             tmpl.Triggers.Add(hover);
 
             btn.Template = tmpl;
@@ -170,7 +178,7 @@ namespace WinSecurePC.Widget
             tmpl.VisualTree = borderFactory;
 
             Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(Border.BorderBrushProperty, BrushCyan, "DeckTabBd"));
+            hover.Setters.Add(new Setter(Border.BorderBrushProperty, BrushEmerald, "DeckTabBd"));
             tmpl.Triggers.Add(hover);
 
             btn.Template = tmpl;
@@ -276,8 +284,8 @@ namespace WinSecurePC.Widget
             itemHover.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
             itemStyle.Triggers.Add(itemHover);
             Trigger itemSel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
-            itemSel.Setters.Add(new Setter(Control.BackgroundProperty, BrushCyanDim));
-            itemSel.Setters.Add(new Setter(Control.ForegroundProperty, BrushCyan));
+            itemSel.Setters.Add(new Setter(Control.BackgroundProperty, BrushEmeraldDim));
+            itemSel.Setters.Add(new Setter(Control.ForegroundProperty, BrushEmerald));
             itemStyle.Triggers.Add(itemSel);
             cb.ItemContainerStyle = itemStyle;
 
@@ -346,7 +354,7 @@ namespace WinSecurePC.Widget
             toggleBd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
             FrameworkElementFactory arrowTxt = new FrameworkElementFactory(typeof(TextBlock));
             arrowTxt.SetValue(TextBlock.TextProperty, "▾");
-            arrowTxt.SetValue(TextBlock.ForegroundProperty, BrushCyan);
+            arrowTxt.SetValue(TextBlock.ForegroundProperty, BrushEmerald);
             arrowTxt.SetValue(TextBlock.FontSizeProperty, 11.0);
             arrowTxt.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
             arrowTxt.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
@@ -395,7 +403,7 @@ namespace WinSecurePC.Widget
             ControlTemplate cbTmpl = new ControlTemplate(typeof(ComboBox));
             cbTmpl.VisualTree = root;
             Trigger hoverBd = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hoverBd.Setters.Add(new Setter(Border.BorderBrushProperty, BrushCyan, "MainBd"));
+            hoverBd.Setters.Add(new Setter(Border.BorderBrushProperty, BrushEmerald, "MainBd"));
             cbTmpl.Triggers.Add(hoverBd);
             cb.Template = cbTmpl;
 
@@ -544,14 +552,14 @@ namespace WinSecurePC.Widget
             tmpl.Triggers.Add(hoverTrig);
 
             Trigger ascTrig = new Trigger { Property = DataGridColumnHeader.SortDirectionProperty, Value = ListSortDirection.Ascending };
-            ascTrig.Setters.Add(new Setter(Control.ForegroundProperty, BrushCyan));
-            ascTrig.Setters.Add(new Setter(TextBlock.ForegroundProperty, BrushCyan, "UpArrow"));
+            ascTrig.Setters.Add(new Setter(Control.ForegroundProperty, BrushEmerald));
+            ascTrig.Setters.Add(new Setter(TextBlock.ForegroundProperty, BrushEmerald, "UpArrow"));
             ascTrig.Setters.Add(new Setter(UIElement.OpacityProperty, 0.25, "DownArrow"));
             tmpl.Triggers.Add(ascTrig);
 
             Trigger descTrig = new Trigger { Property = DataGridColumnHeader.SortDirectionProperty, Value = ListSortDirection.Descending };
-            descTrig.Setters.Add(new Setter(Control.ForegroundProperty, BrushCyan));
-            descTrig.Setters.Add(new Setter(TextBlock.ForegroundProperty, BrushCyan, "DownArrow"));
+            descTrig.Setters.Add(new Setter(Control.ForegroundProperty, BrushEmerald));
+            descTrig.Setters.Add(new Setter(TextBlock.ForegroundProperty, BrushEmerald, "DownArrow"));
             descTrig.Setters.Add(new Setter(UIElement.OpacityProperty, 0.25, "UpArrow"));
             tmpl.Triggers.Add(descTrig);
 

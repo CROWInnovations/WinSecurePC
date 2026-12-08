@@ -73,21 +73,32 @@ namespace WinSecurePC.Widget
         }
 
         private readonly string _baseDir;
+        private readonly bool _suppressOsTrayIcons;
         private uint _wmTaskbarCreated;
+        private Forms.ContextMenuStrip _trayContextMenu;
         private Forms.ToolStripMenuItem _trayStatusMenuItem;
         private ConnectionTrackerEngine _localEngine;
         private bool _usingRemoteService;
 
+        // Single System Tray Shield Logo icon only
         private Forms.NotifyIcon _trayIcon;
         private ShieldVisualState _currentTrayState = (ShieldVisualState)(-1);
         private bool _trayHookRegistered;
+        private IntPtr _hookedHwnd = IntPtr.Zero;
         private DateTime _lastTrayShowUtc = DateTime.MinValue;
         private DispatcherTimer _uiTimer;
 
         private bool _isBannerMode;
+        private bool _isHiddenInTray;
         private bool _isFullScreen;
         private Rect _restoreNormalBounds = new Rect(80, 60, 1280, 720);
         private bool _initialAutoWidthApplied;
+
+        private bool _bannerDragPending;
+        private Point _bannerDragStartScreenPt;
+        private double _savedBannerLeft;
+        private double _savedBannerTop;
+        private bool _hasSavedBannerPosition;
 
         private int _activeTabIndex; // 0=Live, 1=Blocked, 2=Logging, 3=Regions/FVEY, 4=Allowlist/System
         private bool _forceExit;
@@ -110,15 +121,41 @@ namespace WinSecurePC.Widget
         private Grid _bannerRoot;
         private Grid _expandedRoot;
 
-        // Compact SecurePC Minimal Single-Row Banner controls
+        // Movable Always-on-Top Banner controls (shown on Minimize): [Logo, "FW:", "Active:", "Out:", "In:", "X"]
         private ContentControl _bannerShieldHost;
+        private SolidColorBrush _lastBannerShieldBrush;
+        private SolidColorBrush _steadyModeShieldBrush = WidgetTheme.BrushEmerald;
+        private ShieldVisualState _steadyTrayShieldState = ShieldVisualState.Enforcing;
+        private TextBlock _bannerFwVal;
         private TextBlock _bannerActiveVal;
+        private Border _bannerOutBlockPill;
         private TextBlock _bannerOutBlockVal;
+        private Border _bannerInBlockPill;
         private TextBlock _bannerInBlockVal;
-        private Border _bannerNicSpeedPill;
-        private TextBlock _bannerNicIpText;
-        private TextBlock _bannerRxSpeedText;
-        private TextBlock _bannerTxSpeedText;
+        private string _lastBannerTextSig = "";
+
+        // Minimized Blocked-Traffic Color Flashing state (Outbound = Crimson Red, Inbound = Amber Gold)
+        private const double BlockFlashDurationSeconds = 15.0;
+        private bool _hasBlockCounterBaseline;
+        private long _prevTotalBlockedOutbound;
+        private long _prevTotalBlockedInbound;
+        private long _prevMaxBlockedEventSeq;
+        private DateTime _lastOutboundBlockDetectedUtc = DateTime.MinValue;
+        private DateTime _lastInboundBlockDetectedUtc = DateTime.MinValue;
+        private DateTime _outboundFlashUntilUtc = DateTime.MinValue;
+        private DateTime _inboundFlashUntilUtc = DateTime.MinValue;
+        private DispatcherTimer _bannerFlashTimer;
+        private int _bannerFlashTick;
+
+        public bool IsOutboundBlockFlashing
+        {
+            get { return _isBannerMode && DateTime.UtcNow < _outboundFlashUntilUtc; }
+        }
+
+        public bool IsInboundBlockFlashing
+        {
+            get { return _isBannerMode && DateTime.UtcNow < _inboundFlashUntilUtc; }
+        }
 
         // Expanded Enterprise Header controls
         private ContentControl _expShieldHost;
@@ -226,53 +263,73 @@ namespace WinSecurePC.Widget
         private double _savedExpandedLeft;
         private double _savedExpandedTop;
         private bool _hasSavedExpandedPosition;
-        private bool _wasFullScreenBeforeBanner;
         private bool _suppressSizeTracking;
 
-        public MainWidgetWindow(string baseDir, bool startInBannerMode)
-            : this(baseDir, startInBannerMode, false)
+        public MainWidgetWindow(string baseDir, bool startClosedInSystemTray)
+            : this(baseDir, startClosedInSystemTray, false)
         {
         }
 
-        public MainWidgetWindow(string baseDir, bool startInBannerMode, bool startHiddenInSystemTray)
+        public MainWidgetWindow(string baseDir, bool startHiddenInSystemTray, bool suppressOsTrayIcons)
         {
             _baseDir = baseDir;
-            _isBannerMode = startInBannerMode;
+            _isHiddenInTray = startHiddenInSystemTray;
+            _isBannerMode = false;
+            _suppressOsTrayIcons = suppressOsTrayIcons;
 
             Title = "WinSecurePC Firewall Widget";
             WindowStyle = WindowStyle.None;
             AllowsTransparency = false;
             Background = WidgetTheme.BrushWindowBg;
-            Topmost = _isBannerMode;
+            Topmost = false;
             ShowInTaskbar = !startHiddenInSystemTray;
 
             string icoPath = System.IO.Path.Combine(_baseDir, "assets", "winsecurepc.ico");
             if (File.Exists(icoPath))
             {
-                try { Icon = new BitmapImage(new Uri(icoPath, UriKind.Absolute)); } catch { }
+                BitmapImage icoImg = LoadBitmapUnlocked(icoPath);
+                if (icoImg != null) Icon = icoImg;
             }
 
-            WindowChrome chrome = new WindowChrome
-            {
-                CaptionHeight = 0,
-                CornerRadius = new CornerRadius(10),
-                GlassFrameThickness = new Thickness(0),
-                ResizeBorderThickness = new Thickness(6),
-                UseAeroCaptionButtons = false
-            };
-            WindowChrome.SetWindowChrome(this, chrome);
+            ApplyWindowChromeForCurrentMode();
 
-            ConnectOrStartEngine();
+            if (!_suppressOsTrayIcons)
+            {
+                ConnectOrStartEngine();
+            }
+            else
+            {
+                _lastSnapshot = new TelemetrySnapshot
+                {
+                    EngineMode = "STARTING",
+                    WfpStatusDetail = "Initializing...",
+                    FirewallProfiles = "All Profiles ON",
+                    ActiveInterfaceName = "Ethernet",
+                    ActiveInterfaceLinkSpeed = "1 Gbps",
+                    ActiveFirewallProfile = "Private",
+                    ActiveProfileFirewallOn = true,
+                    DataRateRxText = "↓ 0 B/s",
+                    DataRateTxText = "↑ 0 B/s",
+                    DataSpeedSummary = "↓ 0 B/s   ↑ 0 B/s",
+                    GeoIpBuiltUtc = DateTime.UtcNow.ToString("yyyy-MM-dd"),
+                    GeoIpCountriesCount = 239,
+                    Policy = new SecurityPolicyConfig()
+                };
+            }
             BuildUserInterface();
             InitSystemTray();
             ApplyWindowModeLayout(true, false);
             ApplySnapshotToUi();
-            RefreshUiFromBackend();
+            if (!_suppressOsTrayIcons)
+            {
+                RefreshUiFromBackend();
+            }
 
             Loaded += delegate
             {
-                if (!_isBannerMode && !_isFullScreen)
+                if (!_isHiddenInTray && !_isBannerMode && !_isFullScreen)
                 {
+                    _initialAutoWidthApplied = true;
                     AutoFitWindowWidthToDisplayedColumns(true);
                 }
             };
@@ -282,9 +339,21 @@ namespace WinSecurePC.Widget
             _uiTimer.Tick += delegate { RefreshUiFromBackend(); };
             _uiTimer.Start();
 
+            _bannerFlashTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher);
+            _bannerFlashTimer.Interval = TimeSpan.FromMilliseconds(220);
+            _bannerFlashTimer.Tick += delegate { OnBannerFlashTick(); };
+
+            StateChanged += delegate
+            {
+                if (!_suppressSizeTracking && !_isHiddenInTray && !_isBannerMode && WindowState == WindowState.Minimized)
+                {
+                    Dispatcher.BeginInvoke(new Action(MinimizeToAlwaysOnTopBanner));
+                }
+            };
+
             SizeChanged += delegate
             {
-                if (!_suppressSizeTracking && !_isBannerMode && !_isFullScreen && WindowState == WindowState.Normal)
+                if (!_suppressSizeTracking && !_isHiddenInTray && !_isBannerMode && !_isFullScreen && WindowState == WindowState.Normal)
                 {
                     if (Width >= 860) _savedExpandedWidth = Width;
                     if (Height >= 520) _savedExpandedHeight = Height;
@@ -294,11 +363,20 @@ namespace WinSecurePC.Widget
 
             LocationChanged += delegate
             {
-                if (!_suppressSizeTracking && !_isBannerMode && !_isFullScreen && WindowState == WindowState.Normal && IsVisible)
+                if (!_suppressSizeTracking && WindowState == WindowState.Normal && IsVisible)
                 {
-                    _savedExpandedLeft = Left;
-                    _savedExpandedTop = Top;
-                    _hasSavedExpandedPosition = true;
+                    if (_isBannerMode)
+                    {
+                        _savedBannerLeft = Left;
+                        _savedBannerTop = Top;
+                        _hasSavedBannerPosition = true;
+                    }
+                    else if (!_isHiddenInTray && !_isFullScreen)
+                    {
+                        _savedExpandedLeft = Left;
+                        _savedExpandedTop = Top;
+                        _hasSavedExpandedPosition = true;
+                    }
                 }
             };
 
@@ -307,7 +385,7 @@ namespace WinSecurePC.Widget
 
         private bool EnsureAdminAuthorizedInteractive(string actionDescription)
         {
-            Window ownerWin = IsVisible && WindowState != WindowState.Minimized ? this : null;
+            Window ownerWin = (!_isHiddenInTray && !_isBannerMode && IsVisible && WindowState != WindowState.Minimized) ? this : null;
             AdminPasswordDialog dlg = new AdminPasswordDialog(ownerWin, actionDescription, SendBackendCommand);
             bool? res = dlg.ShowDialog();
             if (res == true && !string.IsNullOrEmpty(dlg.IssuedTicket))
@@ -418,7 +496,7 @@ namespace WinSecurePC.Widget
                         {
                             _lastSnapshot = initialSnap;
                             ApplySnapshotToUi();
-                            if (!_initialAutoWidthApplied && !_isBannerMode && !_isFullScreen)
+                            if (!_initialAutoWidthApplied && !_isHiddenInTray && !_isBannerMode && !_isFullScreen)
                             {
                                 _initialAutoWidthApplied = true;
                                 AutoFitWindowWidthToDisplayedColumns(true);
@@ -513,6 +591,17 @@ namespace WinSecurePC.Widget
             });
         }
 
+        private static bool IsInsideInteractiveButton(DependencyObject source)
+        {
+            DependencyObject cur = source;
+            while (cur != null)
+            {
+                if (cur is Button) return true;
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+            return false;
+        }
+
         private void BuildUserInterface()
         {
             _outerBorder = new Border
@@ -525,7 +614,7 @@ namespace WinSecurePC.Widget
             };
 
             Grid master = new Grid();
-            _bannerRoot = BuildCompactBannerUi();
+            _bannerRoot = BuildMovableAlwaysOnTopBannerUi();
             _expandedRoot = BuildExpandedWidgetUi();
 
             master.Children.Add(_bannerRoot);
@@ -534,104 +623,129 @@ namespace WinSecurePC.Widget
             Content = _outerBorder;
         }
 
-        private Grid BuildCompactBannerUi()
+        private Grid BuildMovableAlwaysOnTopBannerUi()
         {
             Grid root = new Grid
             {
                 Margin = new Thickness(10, 4, 8, 4),
                 Background = Brushes.Transparent,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Drag to move · Double-click to restore full window"
             };
-            root.MouseLeftButtonDown += OnDragSurfaceMouseDown;
 
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 0: Shield Logo (far left)
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 1: Active
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 2: OUT
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 3: IN
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // 4: Interface (Local IP) + Speeds
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 5: Expand + X (far right)
+            root.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (IsInsideInteractiveButton(e.OriginalSource as DependencyObject))
+                {
+                    _bannerDragPending = false;
+                    return;
+                }
+                if (e.ClickCount >= 2)
+                {
+                    _bannerDragPending = false;
+                    e.Handled = true;
+                    ExpandToMainWindow();
+                    return;
+                }
+                if (e.ClickCount == 1)
+                {
+                    _bannerDragPending = true;
+                    try { _bannerDragStartScreenPt = PointToScreen(e.GetPosition(this)); } catch { _bannerDragPending = false; }
+                }
+            };
+            root.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (!_bannerDragPending) return;
+                if (e.LeftButton != MouseButtonState.Pressed)
+                {
+                    _bannerDragPending = false;
+                    return;
+                }
+                try
+                {
+                    Point curPt = PointToScreen(e.GetPosition(this));
+                    if (Math.Abs(curPt.X - _bannerDragStartScreenPt.X) >= 4.0 ||
+                        Math.Abs(curPt.Y - _bannerDragStartScreenPt.Y) >= 4.0)
+                    {
+                        _bannerDragPending = false;
+                        DragMove();
+                    }
+                }
+                catch
+                {
+                    _bannerDragPending = false;
+                }
+            };
+            root.MouseLeftButtonUp += delegate
+            {
+                _bannerDragPending = false;
+            };
 
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 0: Shield Logo
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 1: FW:
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 2: Active:
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 3: Out:
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 4: In:
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // 5: X (send to System Tray only)
+
+            _lastBannerShieldBrush = WidgetTheme.BrushEmerald;
             _bannerShieldHost = new ContentControl
             {
-                Width = 22,
-                Height = 22,
+                Width = 20,
+                Height = 20,
                 Margin = new Thickness(0, 0, 10, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Content = TrayShieldIconRenderer.CreateVectorShieldGraphic(22, WidgetTheme.BrushEmerald)
+                Content = TrayShieldIconRenderer.CreateVectorShieldGraphic(20, _lastBannerShieldBrush)
             };
             Grid.SetColumn(_bannerShieldHost, 0);
             root.Children.Add(_bannerShieldHost);
 
+            _bannerFwVal = WidgetTheme.MakeSingleLineText("FW: Public", 11.5, FontWeights.Bold, WidgetTheme.BrushCyan, WidgetTheme.FontMono);
+            _bannerFwVal.Margin = new Thickness(0, 0, 11, 0);
+            Grid.SetColumn(_bannerFwVal, 1);
+            root.Children.Add(_bannerFwVal);
+
             _bannerActiveVal = WidgetTheme.MakeSingleLineText("Active: 0", 11.5, FontWeights.Bold, WidgetTheme.BrushEmerald, WidgetTheme.FontMono);
-            _bannerActiveVal.Margin = new Thickness(0, 0, 10, 0);
-            Grid.SetColumn(_bannerActiveVal, 1);
+            _bannerActiveVal.Margin = new Thickness(0, 0, 11, 0);
+            Grid.SetColumn(_bannerActiveVal, 2);
             root.Children.Add(_bannerActiveVal);
 
-            _bannerOutBlockVal = WidgetTheme.MakeSingleLineText("OUT: 0", 11.5, FontWeights.Bold, WidgetTheme.BrushCrimson, WidgetTheme.FontMono);
-            _bannerOutBlockVal.Margin = new Thickness(0, 0, 10, 0);
-            Grid.SetColumn(_bannerOutBlockVal, 2);
-            root.Children.Add(_bannerOutBlockVal);
-
-            _bannerInBlockVal = WidgetTheme.MakeSingleLineText("IN: 0", 11.5, FontWeights.Bold, WidgetTheme.BrushAmber, WidgetTheme.FontMono);
-            _bannerInBlockVal.Margin = new Thickness(0, 0, 11, 0);
-            Grid.SetColumn(_bannerInBlockVal, 3);
-            root.Children.Add(_bannerInBlockVal);
-
-            Grid nicSpeedInner = new Grid { VerticalAlignment = VerticalAlignment.Center };
-            nicSpeedInner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            nicSpeedInner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            nicSpeedInner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _bannerNicIpText = WidgetTheme.MakeSingleLineText("NIC · —", 11.0, FontWeights.SemiBold, WidgetTheme.BrushTextPrimary, WidgetTheme.FontMono);
-            _bannerNicIpText.Margin = new Thickness(0, 0, 10, 0);
-            Grid.SetColumn(_bannerNicIpText, 0);
-            nicSpeedInner.Children.Add(_bannerNicIpText);
-
-            _bannerRxSpeedText = WidgetTheme.MakeSingleLineText("↓ 0 B/s", 11.0, FontWeights.Bold, WidgetTheme.BrushCyan, WidgetTheme.FontMono);
-            _bannerRxSpeedText.Margin = new Thickness(0, 0, 7, 0);
-            Grid.SetColumn(_bannerRxSpeedText, 1);
-            nicSpeedInner.Children.Add(_bannerRxSpeedText);
-
-            _bannerTxSpeedText = WidgetTheme.MakeSingleLineText("↑ 0 B/s", 11.0, FontWeights.Bold, WidgetTheme.BrushEmerald, WidgetTheme.FontMono);
-            Grid.SetColumn(_bannerTxSpeedText, 2);
-            nicSpeedInner.Children.Add(_bannerTxSpeedText);
-
-            _bannerNicSpeedPill = new Border
+            _bannerOutBlockVal = WidgetTheme.MakeSingleLineText("Out: 0", 11.5, FontWeights.Bold, WidgetTheme.BrushCrimson, WidgetTheme.FontMono);
+            _bannerOutBlockPill = new Border
             {
-                Background = WidgetTheme.BrushCardBg,
-                BorderBrush = WidgetTheme.BrushBorder,
+                Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(8, 2, 8, 2),
-                Margin = new Thickness(0, 0, 10, 0),
-                HorizontalAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(0, 0, 7, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Child = nicSpeedInner
+                Child = _bannerOutBlockVal
             };
-            Grid.SetColumn(_bannerNicSpeedPill, 4);
-            root.Children.Add(_bannerNicSpeedPill);
+            Grid.SetColumn(_bannerOutBlockPill, 3);
+            root.Children.Add(_bannerOutBlockPill);
 
-            StackPanel btnStrip = new StackPanel
+            _bannerInBlockVal = WidgetTheme.MakeSingleLineText("In: 0", 11.5, FontWeights.Bold, WidgetTheme.BrushAmber, WidgetTheme.FontMono);
+            _bannerInBlockPill = new Border
             {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center
+                Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(0, 0, 9, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _bannerInBlockVal
             };
-
-            Button expandBtn = WidgetTheme.MakeTacticalButton("Expand", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(9, 2, 9, 2));
-            expandBtn.MinHeight = 24;
-            expandBtn.Margin = new Thickness(0, 0, 5, 0);
-            expandBtn.ToolTip = "Restore previous window size";
-            expandBtn.Click += delegate { ToggleBannerMode(false); };
+            Grid.SetColumn(_bannerInBlockPill, 4);
+            root.Children.Add(_bannerInBlockPill);
 
             Button closeBannerBtn = WidgetTheme.MakeTacticalButton("X", WidgetTheme.BrushCrimson, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
             closeBannerBtn.MinHeight = 24;
-            closeBannerBtn.ToolTip = "Hide to System Tray";
+            closeBannerBtn.ToolTip = "Close to System Tray";
             closeBannerBtn.Click += delegate { HideToSystemTray(); };
-
-            btnStrip.Children.Add(expandBtn);
-            btnStrip.Children.Add(closeBannerBtn);
-            Grid.SetColumn(btnStrip, 5);
-            root.Children.Add(btnStrip);
+            Grid.SetColumn(closeBannerBtn, 5);
+            root.Children.Add(closeBannerBtn);
 
             return root;
         }
@@ -686,7 +800,7 @@ namespace WinSecurePC.Widget
 
             StackPanel titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
             titleStack.Children.Add(WidgetTheme.MakeSingleLineText("WINSECUREPC", 13.5, FontWeights.Bold, WidgetTheme.BrushTextPrimary, WidgetTheme.FontUi));
-            TextBlock subVer = WidgetTheme.MakeSingleLineText(" v" + AppConstants.Version, 10.5, FontWeights.SemiBold, WidgetTheme.BrushCyan, WidgetTheme.FontMono);
+            TextBlock subVer = WidgetTheme.MakeSingleLineText(" v" + AppConstants.Version, 10.5, FontWeights.SemiBold, WidgetTheme.BrushEmerald, WidgetTheme.FontMono);
             titleStack.Children.Add(subVer);
             Grid.SetColumn(titleStack, 1);
             headerGrid.Children.Add(titleStack);
@@ -783,15 +897,10 @@ namespace WinSecurePC.Widget
 
             StackPanel headerActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
-            Button bannerBtn = WidgetTheme.MakeTacticalButton("Banner", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(9, 3, 9, 3));
-            bannerBtn.Margin = new Thickness(0, 0, 5, 0);
-            bannerBtn.ToolTip = "Switch to Always-on-Top compact banner docked at the bottom-right (draggable anywhere)";
-            bannerBtn.Click += delegate { ToggleBannerMode(true); };
-
             Button minBtn = WidgetTheme.MakeTacticalButton("—", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
             minBtn.Margin = new Thickness(0, 0, 5, 0);
-            minBtn.ToolTip = "Minimize window";
-            minBtn.Click += delegate { MinimizeWindowToTaskbar(); };
+            minBtn.ToolTip = "Minimize to Always-on-Top movable banner";
+            minBtn.Click += delegate { MinimizeToAlwaysOnTopBanner(); };
 
             _expFullScreenBtn = WidgetTheme.MakeTacticalButton("□", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
             _expFullScreenBtn.Margin = new Thickness(0, 0, 5, 0);
@@ -799,10 +908,9 @@ namespace WinSecurePC.Widget
             _expFullScreenBtn.Click += delegate { ToggleFullScreenMode(); };
 
             Button closeBtn = WidgetTheme.MakeTacticalButton("X", WidgetTheme.BrushCrimson, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
-            closeBtn.ToolTip = "Close window to System Tray (right-click Tray Shield -> Exit to quit tray icon)";
+            closeBtn.ToolTip = "Close window to System Tray";
             closeBtn.Click += delegate { HideToSystemTray(); };
 
-            headerActions.Children.Add(bannerBtn);
             headerActions.Children.Add(minBtn);
             headerActions.Children.Add(_expFullScreenBtn);
             headerActions.Children.Add(closeBtn);
@@ -1098,7 +1206,7 @@ namespace WinSecurePC.Widget
             Grid.SetColumn(_footerLeftText, 0);
             footerGrid.Children.Add(_footerLeftText);
 
-            _footerRightText = WidgetTheme.MakeSingleLineText("Offline GeoIP DB Ready", 11.2, FontWeights.SemiBold, WidgetTheme.BrushCyan, WidgetTheme.FontMono);
+            _footerRightText = WidgetTheme.MakeSingleLineText("Offline GeoIP DB Ready", 11.2, FontWeights.SemiBold, WidgetTheme.BrushEmerald, WidgetTheme.FontMono);
             _footerRightText.Margin = new Thickness(12, 0, 0, 0);
             Grid.SetColumn(_footerRightText, 1);
             footerGrid.Children.Add(_footerRightText);
@@ -1302,7 +1410,7 @@ namespace WinSecurePC.Widget
 
         public void AutoFitWindowWidthToDisplayedColumns(bool repositionIfNeeded)
         {
-            if (_isBannerMode || _isFullScreen) return;
+            if (_isHiddenInTray || _isBannerMode || _isFullScreen) return;
 
             DataGrid[] gridsToMeasure = repositionIfNeeded
                 ? new DataGrid[] { _liveGrid, _blockedGrid, _loggingGrid, _countryGrid, _allowGrid }
@@ -2294,12 +2402,12 @@ namespace WinSecurePC.Widget
             fRow1.Children.Add(_logServiceCombo);
 
             AddInlineLabel(fRow1, 6, "DST:");
-            _logDstBox = MakeLogInputBox("", "Destination IP, CIDR (96.46.186.0/24), IP range, or IP:Port");
+            _logDstBox = MakeLogInputBox("", "Destination IP, CIDR (203.0.113.0/24), IP range, or IP:Port");
             Grid.SetColumn(_logDstBox, 7);
             fRow1.Children.Add(_logDstBox);
 
             AddInlineLabel(fRow1, 8, "DOMAIN:");
-            _logDomainBox = MakeLogInputBox("", "Domain, hostname, or TLD (e.g. yahoo.com, .ru)");
+            _logDomainBox = MakeLogInputBox("", "Domain, hostname, or TLD (e.g. example.com, .ru)");
             Grid.SetColumn(_logDomainBox, 9);
             fRow1.Children.Add(_logDomainBox);
 
@@ -3302,7 +3410,30 @@ namespace WinSecurePC.Widget
             }
         }
 
-        // --- TAB 6: ABOUT PAGE (Synchronized with https://crowinnovations.com/#about) ---
+        private static BitmapImage LoadBitmapUnlocked(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                using (MemoryStream ms = new MemoryStream(bytes))
+                {
+                    BitmapImage bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.StreamSource = ms;
+                    bi.EndInit();
+                    bi.Freeze();
+                    return bi;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // --- TAB 6: ABOUT PAGE (Modeled after CROWInnovations/WinSentinel style & concise architecture overview) ---
         private Grid BuildAboutPanel()
         {
             Grid host = new Grid();
@@ -3314,146 +3445,112 @@ namespace WinSecurePC.Widget
 
             StackPanel root = new StackPanel { Margin = new Thickness(2, 2, 4, 4) };
 
-            // 1. About Narrative Overview Card ("CROW Innovations in action:" from crowinnovations.com/#about)
+            // 1. Hero Product Card (WinSentinel-style Cyber Shield Banner + Focused Enterprise Overview)
             Border heroCard = new Border
             {
                 Background = WidgetTheme.BrushCardBg,
                 BorderBrush = WidgetTheme.BrushBorderBright,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(22, 18, 22, 18),
-                Margin = new Thickness(0, 0, 0, 12)
+                Padding = new Thickness(18, 15, 20, 15),
+                Margin = new Thickness(0, 0, 0, 10)
             };
 
             Grid heroGrid = new Grid();
-            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.85, GridUnitType.Star), MaxWidth = 460 });
+            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.65, GridUnitType.Star) });
 
-            string crowLogoPath = System.IO.Path.Combine(_baseDir, "assets", "crow_logo.png");
-            if (!File.Exists(crowLogoPath))
+            string bannerImgPath = System.IO.Path.Combine(_baseDir, "assets", "winsecurepc_banner.png");
+            if (!File.Exists(bannerImgPath))
             {
-                string altLogo = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "assets", "crow_logo.png");
-                if (File.Exists(altLogo)) crowLogoPath = altLogo;
+                string altBanner = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "assets", "winsecurepc_banner.png");
+                if (File.Exists(altBanner)) bannerImgPath = altBanner;
             }
-            if (File.Exists(crowLogoPath))
+            BitmapImage bannerBmp = LoadBitmapUnlocked(bannerImgPath);
+            if (bannerBmp != null)
             {
-                try
+                Image heroImg = new Image
                 {
-                    RadialGradientBrush logoGlowBg = new RadialGradientBrush(
-                        Color.FromArgb(72, 56, 189, 248),
-                        Color.FromArgb(18, 226, 232, 240));
-                    logoGlowBg.RadiusX = 0.65;
-                    logoGlowBg.RadiusY = 0.65;
-                    logoGlowBg.Freeze();
+                    Source = bannerBmp,
+                    Stretch = Stretch.Uniform,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                RenderOptions.SetBitmapScalingMode(heroImg, BitmapScalingMode.HighQuality);
 
-                    Image logoImg = new Image
-                    {
-                        Source = new BitmapImage(new Uri(crowLogoPath, UriKind.Absolute)),
-                        Height = 126,
-                        Stretch = Stretch.Uniform,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    RenderOptions.SetBitmapScalingMode(logoImg, BitmapScalingMode.HighQuality);
-
-                    Border logoFrame = new Border
-                    {
-                        Background = logoGlowBg,
-                        BorderBrush = WidgetTheme.BrushBorderBright,
-                        BorderThickness = new Thickness(1.2),
-                        CornerRadius = new CornerRadius(10),
-                        Padding = new Thickness(16, 12, 16, 12),
-                        Margin = new Thickness(0, 0, 22, 0),
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Cursor = Cursors.Hand,
-                        ToolTip = "CROW Innovations — Cyber Research in Offensive Warfare (https://crowinnovations.com/#about)",
-                        Child = logoImg
-                    };
-                    logoFrame.MouseLeftButtonUp += delegate { OpenExternalUrl("https://crowinnovations.com/#about"); };
-                    Grid.SetColumn(logoFrame, 0);
-                    heroGrid.Children.Add(logoFrame);
-                }
-                catch { }
+                Border artFrame = new Border
+                {
+                    Background = WidgetTheme.BrushWindowBg,
+                    BorderBrush = WidgetTheme.BrushBorderBright,
+                    BorderThickness = new Thickness(1.2),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(4),
+                    Margin = new Thickness(0, 0, 18, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Cursor = Cursors.Hand,
+                    ToolTip = "WinSecurePC — Enterprise-Grade Kernel WFP Firewall & Process Forensics (https://github.com/CROWInnovations/WinSecurePC)",
+                    Child = heroImg
+                };
+                artFrame.MouseLeftButtonUp += delegate { OpenExternalUrl("https://github.com/CROWInnovations/WinSecurePC"); };
+                Grid.SetColumn(artFrame, 0);
+                heroGrid.Children.Add(artFrame);
             }
 
             StackPanel heroText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
 
             WrapPanel badgeRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 7) };
-            badgeRow.Children.Add(MakeAboutPillBadge("CROW INNOVATIONS · CYBER RESEARCH IN OFFENSIVE WARFARE", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim));
-            badgeRow.Children.Add(MakeAboutPillBadge("20+ YEARS EXPERIENCE", WidgetTheme.BrushCrimson, WidgetTheme.BrushCrimsonDim));
-            badgeRow.Children.Add(MakeAboutPillBadge("APPLIED AI & CUSTOM TOOLS", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
+            badgeRow.Children.Add(MakeAboutPillBadge("WINDOWS 10 | 11 | SERVER", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim));
+            badgeRow.Children.Add(MakeAboutPillBadge("NATIVE x64 WPF + KERNEL WFP", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
+            badgeRow.Children.Add(MakeAboutPillBadge("100% LOCAL OFFLINE", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
+            badgeRow.Children.Add(MakeAboutPillBadge("STATUS: PRODUCTION READY", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
             heroText.Children.Add(badgeRow);
 
-            TextBlock heroTitle = new TextBlock
+            StackPanel titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 3) };
+            UIElement miniShield = TrayShieldIconRenderer.CreateVectorShieldGraphic(22, WidgetTheme.BrushEmerald);
+            FrameworkElement miniShieldFe = miniShield as FrameworkElement;
+            if (miniShieldFe != null) miniShieldFe.Margin = new Thickness(0, 0, 8, 0);
+            titleLine.Children.Add(miniShield);
+            titleLine.Children.Add(WidgetTheme.MakeSingleLineText("Win", 20.0, FontWeights.Bold, WidgetTheme.BrushTextPrimary, WidgetTheme.FontUi));
+            titleLine.Children.Add(WidgetTheme.MakeSingleLineText("SecurePC", 20.0, FontWeights.Bold, WidgetTheme.BrushEmerald, WidgetTheme.FontUi));
+            TextBlock verTag = WidgetTheme.MakeSingleLineText("  v" + AppConstants.Version, 12.0, FontWeights.Bold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
+            verTag.VerticalAlignment = VerticalAlignment.Bottom;
+            verTag.Margin = new Thickness(0, 0, 0, 2);
+            titleLine.Children.Add(verTag);
+            heroText.Children.Add(titleLine);
+
+            heroText.Children.Add(new TextBlock
             {
-                Text = "CROW Innovations in action:",
+                Text = "Enterprise-Grade Windows Kernel WFP Firewall, Live Socket Telemetry & Endpoint Process Forensics Suite",
                 FontFamily = WidgetTheme.FontUi,
-                FontSize = 18.0,
-                FontWeight = FontWeights.Bold,
-                Foreground = WidgetTheme.BrushTextPrimary,
+                FontSize = 13.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = WidgetTheme.BrushEmerald,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 8)
-            };
-            heroText.Children.Add(heroTitle);
+            });
 
-            TextBlock para1 = new TextBlock
+            heroText.Children.Add(new TextBlock
             {
-                Text = "Starting from a point of accepting that any system can be compromised, we assist in evaluating and implementing layers of trust zones, using the latest techniques to harden security postures, develop offensive tooling, and support high-consequence technical missions.",
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 12.5,
-                Foreground = WidgetTheme.BrushTextPrimary,
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 19.0,
-                Margin = new Thickness(0, 0, 0, 6)
-            };
-            heroText.Children.Add(para1);
-
-            TextBlock para2 = new TextBlock
-            {
-                Text = "Our team brings more than 20 years of experience in offensive cyber operations, exploitation analysis, penetration testing, and cyber forensics.",
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = WidgetTheme.BrushCyan,
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 19.0,
-                Margin = new Thickness(0, 0, 0, 6)
-            };
-            heroText.Children.Add(para2);
-
-            TextBlock para3 = new TextBlock
-            {
-                Text = "Our core research includes autonomous AI agents, local model deployments, automated vulnerability triage, and connected system resilience.",
+                Text = "WinSecurePC is a standalone, zero-cloud-dependency kernel firewall, real-time socket telemetry monitor, and endpoint process forensics suite for Windows 11, 10, and Windows Server (2019/2022/2025). It enforces FVEY-aware regional and TLD perimeter blocking via Windows Filtering Platform while giving defenders read-only visibility into active sockets, TLS X.509 certificates, historical flow logs, and process execution graphs.",
                 FontFamily = WidgetTheme.FontUi,
                 FontSize = 12.3,
-                Foreground = WidgetTheme.BrushTextSecondary,
+                Foreground = WidgetTheme.BrushTextPrimary,
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 18.5,
                 Margin = new Thickness(0, 0, 0, 12)
-            };
-            heroText.Children.Add(para3);
+            });
 
             WrapPanel linkRow = new WrapPanel { Orientation = Orientation.Horizontal };
-            Button aboutWebBtn = WidgetTheme.MakeTacticalButton("CROWINNOVATIONS.COM/#about ↗", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(12, 5, 12, 5));
-            aboutWebBtn.Margin = new Thickness(0, 0, 8, 4);
-            aboutWebBtn.Click += delegate { OpenExternalUrl("https://crowinnovations.com/#about"); };
+            Button repoBtn = WidgetTheme.MakeTacticalButton("WinSecurePC GitHub ↗", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(12, 5, 12, 5));
+            repoBtn.Margin = new Thickness(0, 0, 8, 4);
+            repoBtn.Click += delegate { OpenExternalUrl("https://github.com/CROWInnovations/WinSecurePC"); };
 
-            Button servicesBtn = WidgetTheme.MakeTacticalButton("Services & Capabilities ↗", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(12, 5, 12, 5));
-            servicesBtn.Margin = new Thickness(0, 0, 8, 4);
-            servicesBtn.Click += delegate { OpenExternalUrl("https://crowinnovations.com/services.html"); };
+            Button orgBtn = WidgetTheme.MakeTacticalButton("CROW Innovations ↗", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(12, 5, 12, 5));
+            orgBtn.Margin = new Thickness(0, 0, 8, 4);
+            orgBtn.Click += delegate { OpenExternalUrl("https://github.com/CROWInnovations"); };
 
-            Button toolsBtn = WidgetTheme.MakeTacticalButton("Tools & Utilities ↗", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(12, 5, 12, 5));
-            toolsBtn.Margin = new Thickness(0, 0, 8, 4);
-            toolsBtn.Click += delegate { OpenExternalUrl("https://crowinnovations.com/tools.html"); };
-
-            Button researchBtn = WidgetTheme.MakeTacticalButton("Research & Agenda ↗", WidgetTheme.BrushCrimson, WidgetTheme.BrushCrimsonDim, WidgetTheme.BrushCrimson, new Thickness(12, 5, 12, 5));
-            researchBtn.Margin = new Thickness(0, 0, 0, 4);
-            researchBtn.Click += delegate { OpenExternalUrl("https://crowinnovations.com/research.html"); };
-
-            linkRow.Children.Add(aboutWebBtn);
-            linkRow.Children.Add(servicesBtn);
-            linkRow.Children.Add(toolsBtn);
-            linkRow.Children.Add(researchBtn);
+            linkRow.Children.Add(repoBtn);
+            linkRow.Children.Add(orgBtn);
             heroText.Children.Add(linkRow);
 
             Grid.SetColumn(heroText, 1);
@@ -3461,155 +3558,83 @@ namespace WinSecurePC.Widget
             heroCard.Child = heroGrid;
             root.Children.Add(heroCard);
 
-            // 2. Three Operational Pillars / Focus Areas (exact stat-cards from crowinnovations.com/#about)
-            Grid pillars = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-            pillars.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            pillars.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            pillars.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            pillars.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            pillars.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            // 2. Six Concise Capability Modules (Matched to WinSentinel Shield Architecture Style)
+            Grid capGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            capGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            capGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
+            capGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            Border p1 = MakeAboutPillarCard(
-                "🛡",
-                WidgetTheme.BrushCrimson,
-                WidgetTheme.BrushCrimsonDim,
-                "20+ Years",
-                "Offensive Cyber & Forensics Experience");
-            Grid.SetColumn(p1, 0);
-            pillars.Children.Add(p1);
+            AddAboutCapabilityCell(capGrid, 0, 0, "🛡", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
+                "Kernel WFP & GeoIP Rules",
+                "Coalesced IPv4/IPv6 supernet & TLD filters across 239 countries/territories with FVEY-aware defaults.");
+            AddAboutCapabilityCell(capGrid, 0, 2, "⚡", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim,
+                "Live Socket & TLS Telemetry",
+                "Real-time TCP/UDP socket attribution with local OpenSSL & X.509 certificate chain inspection.");
+            AddAboutCapabilityCell(capGrid, 0, 4, "⬡", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
+                "Process Forensics & Graphs",
+                "Read-only PID/PPID lineage, Authenticode, SHA-256, Prefetch run counts, and collapsible flow graphs.");
+            AddAboutCapabilityCell(capGrid, 2, 0, "⌕", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim,
+                "Blue Team Log Scanner",
+                "Pinnable multi-criteria historical search across time windows, services, CIDRs, domains & CSV export.");
+            AddAboutCapabilityCell(capGrid, 2, 2, "◈", WidgetTheme.BrushAmber, WidgetTheme.BrushAmberDim,
+                "Minimized HUD & Block Alerts",
+                "Always-on-Top desktop banner with outbound (crimson) and inbound (amber) blocked-traffic flashing.");
+            AddAboutCapabilityCell(capGrid, 2, 4, "🔒", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
+                "Privilege-Separated Guard",
+                "Open read-only visibility for standard users; Windows Admin verification required for policy edits.");
 
-            Border p2 = MakeAboutPillarCard(
-                "⬡",
-                WidgetTheme.BrushCyan,
-                WidgetTheme.BrushCyanDim,
-                "Applied AI",
-                "Adversarial Testing & Local Model Workflows");
-            Grid.SetColumn(p2, 2);
-            pillars.Children.Add(p2);
+            root.Children.Add(capGrid);
 
-            Border p3 = MakeAboutPillarCard(
-                "⚙",
-                WidgetTheme.BrushCrimson,
-                WidgetTheme.BrushCrimsonDim,
-                "Custom Tools",
-                "Research & Mission Automation");
-            Grid.SetColumn(p3, 4);
-            pillars.Children.Add(p3);
-
-            root.Children.Add(pillars);
-
-            // 3. Advancing Capabilities, License & CROW Community Tools Standard Card
-            Border missionCard = new Border
+            // 3. Enterprise Stability Guarantees & License Footer (Focused & Brief)
+            Border footerCard = new Border
             {
                 Background = WidgetTheme.BrushCardBg,
-                BorderBrush = WidgetTheme.BrushCyan,
+                BorderBrush = WidgetTheme.BrushEmerald,
                 BorderThickness = new Thickness(3, 1, 1, 1),
                 CornerRadius = new CornerRadius(7),
-                Padding = new Thickness(18, 14, 18, 14)
+                Padding = new Thickness(16, 11, 16, 11)
             };
 
-            Grid missionGrid = new Grid();
-            missionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            missionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            StackPanel pStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
-
-            pStack.Children.Add(new TextBlock
+            StackPanel fStack = new StackPanel();
+            fStack.Children.Add(new TextBlock
             {
-                Text = "Advancing Capabilities within the Cyber Domain & Applied AI",
+                Text = "Enterprise Stability & Security Guarantees:  100% Local Offline Engine (zero cloud dependencies)  ·  Windows Updates & Core Drivers Uninterrupted  ·  Dynamic WFP Fail-Safe & 15-Minute Temporary Exemptions",
                 FontFamily = WidgetTheme.FontUi,
-                FontSize = 13.8,
-                FontWeight = FontWeights.Bold,
+                FontSize = 11.8,
+                FontWeight = FontWeights.SemiBold,
                 Foreground = WidgetTheme.BrushTextPrimary,
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 5)
             });
 
-            pStack.Children.Add(new TextBlock
+            fStack.Children.Add(new TextBlock
             {
-                Text = "CROW Innovations advances Cyber Research in Offensive Warfare through adversary simulation, exploitation research, and applied artificial intelligence. We specialize in identifying exploitable vulnerabilities, evaluating emerging technologies, and translating empirical research into actionable security enhancements—including WinSecurePC v" + AppConstants.Version + " (100% local offline WFP GeoIP enforcement, Blue Team logging, and read-only endpoint forensics).",
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 12.0,
-                Foreground = WidgetTheme.BrushTextSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 18.0,
-                Margin = new Thickness(0, 0, 0, 6)
-            });
-
-            pStack.Children.Add(new TextBlock
-            {
-                Text = "License: CROW INNOVATIONS Non-Commercial Software License (Free for personal, educational, research & internal defensive use; commercial use prohibited without prior written approval).",
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 11.3,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = WidgetTheme.BrushEmerald,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 6)
-            });
-
-            pStack.Children.Add(new TextBlock
-            {
-                Text = "© 2026 CROW Innovations. All rights reserved.   |   https://crowinnovations.com   |   contact@crowinnovations.com   |   security@crowinnovations.com",
+                Text = "License: CROW INNOVATIONS Non-Commercial Software License (Free for personal, educational, research & internal defensive use; commercial use requires written approval).  |  Maintained by CROW Innovations (https://github.com/CROWInnovations)",
                 FontFamily = WidgetTheme.FontMono,
-                FontSize = 10.9,
-                Foreground = WidgetTheme.BrushTextMuted,
+                FontSize = 10.8,
+                Foreground = WidgetTheme.BrushTextSecondary,
                 TextWrapping = TextWrapping.Wrap
             });
 
-            Grid.SetColumn(pStack, 0);
-            missionGrid.Children.Add(pStack);
-
-            string crowEmblemPath = System.IO.Path.Combine(_baseDir, "assets", "CROW_Logo-NoWords_Transparent_Glow-NoBackground.png");
-            if (!File.Exists(crowEmblemPath)) crowEmblemPath = crowLogoPath;
-            if (File.Exists(crowEmblemPath))
-            {
-                try
-                {
-                    StackPanel badgeCol = new StackPanel
-                    {
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    Image embImg = new Image
-                    {
-                        Source = new BitmapImage(new Uri(crowEmblemPath, UriKind.Absolute)),
-                        Height = 56,
-                        Stretch = Stretch.Uniform,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        Margin = new Thickness(0, 0, 0, 7)
-                    };
-                    RenderOptions.SetBitmapScalingMode(embImg, BitmapScalingMode.HighQuality);
-                    badgeCol.Children.Add(embImg);
-
-                    Button portalBtn = WidgetTheme.MakeTacticalButton("CROW TOOLS ↗", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(10, 3, 10, 3));
-                    portalBtn.MinHeight = 23;
-                    portalBtn.Click += delegate { OpenExternalUrl("https://crowinnovations.com/tools.html"); };
-                    badgeCol.Children.Add(portalBtn);
-
-                    Border emblemBox = new Border
-                    {
-                        Background = WidgetTheme.BrushInputBg,
-                        BorderBrush = WidgetTheme.BrushBorderBright,
-                        BorderThickness = new Thickness(1),
-                        CornerRadius = new CornerRadius(7),
-                        Padding = new Thickness(14, 10, 14, 10),
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Cursor = Cursors.Hand,
-                        ToolTip = "Explore CROW Innovations Community Tools (https://crowinnovations.com/tools.html)",
-                        Child = badgeCol
-                    };
-                    emblemBox.MouseLeftButtonUp += delegate { OpenExternalUrl("https://crowinnovations.com/tools.html"); };
-                    Grid.SetColumn(emblemBox, 1);
-                    missionGrid.Children.Add(emblemBox);
-                }
-                catch { }
-            }
-
-            missionCard.Child = missionGrid;
-            root.Children.Add(missionCard);
+            footerCard.Child = fStack;
+            root.Children.Add(footerCard);
 
             sv.Content = root;
             host.Children.Add(sv);
             return host;
+        }
+
+        private static void AddAboutCapabilityCell(Grid grid, int row, int col, string iconGlyph, Brush accent, Brush accentDim, string title, string summary)
+        {
+            Border card = MakeAboutPillarCard(iconGlyph, accent, accentDim, title, summary);
+            Grid.SetRow(card, row);
+            Grid.SetColumn(card, col);
+            grid.Children.Add(card);
         }
 
         private static Border MakeAboutPillBadge(string text, Brush fg, Brush bg)
@@ -3662,22 +3687,23 @@ namespace WinSecurePC.Widget
             sp.Children.Add(new TextBlock
             {
                 Text = statNumber,
-                FontFamily = WidgetTheme.FontMono,
-                FontSize = 18.0,
+                FontFamily = WidgetTheme.FontUi,
+                FontSize = 13.0,
                 FontWeight = FontWeights.Bold,
                 Foreground = accent,
                 TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 0, 0, 2)
             });
             sp.Children.Add(new TextBlock
             {
                 Text = statLabel,
                 FontFamily = WidgetTheme.FontUi,
-                FontSize = 12.2,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = WidgetTheme.BrushTextPrimary,
+                FontSize = 11.5,
+                FontWeight = FontWeights.Normal,
+                Foreground = WidgetTheme.BrushTextSecondary,
                 TextWrapping = TextWrapping.Wrap,
-                LineHeight = 16.5
+                LineHeight = 15.8
             });
             Grid.SetColumn(sp, 1);
             g.Children.Add(sp);
@@ -3887,7 +3913,7 @@ namespace WinSecurePC.Widget
             if (_cardDeckHost != null) _cardDeckHost.Visibility = inCardDeck ? Visibility.Visible : Visibility.Collapsed;
             if (_otherPagesHost != null) _otherPagesHost.Visibility = inCardDeck ? Visibility.Collapsed : Visibility.Visible;
 
-            Brush[] deckAccents = new Brush[] { WidgetTheme.BrushCyan, WidgetTheme.BrushCrimson, WidgetTheme.BrushEmerald };
+            Brush[] deckAccents = new Brush[] { WidgetTheme.BrushEmerald, WidgetTheme.BrushCrimson, WidgetTheme.BrushCyan };
             if (inCardDeck && _cardDeckFrontBorder != null)
             {
                 _cardDeckFrontBorder.BorderBrush = deckAccents[index];
@@ -3912,8 +3938,8 @@ namespace WinSecurePC.Widget
                 }
                 else
                 {
-                    Brush tabAcc = i == 5 ? WidgetTheme.BrushAmber : WidgetTheme.BrushCyan;
-                    Brush tabBg = i == 5 ? WidgetTheme.BrushAmberDim : WidgetTheme.BrushCyanDim;
+                    Brush tabAcc = i == 5 ? WidgetTheme.BrushAmber : WidgetTheme.BrushEmerald;
+                    Brush tabBg = i == 5 ? WidgetTheme.BrushAmberDim : WidgetTheme.BrushEmeraldDim;
                     _tabButtons[i].Background = active ? tabBg : WidgetTheme.BrushCardBg;
                     _tabButtons[i].BorderBrush = active ? tabAcc : WidgetTheme.BrushBorder;
                     _tabButtons[i].Foreground = active ? tabAcc : WidgetTheme.BrushTextSecondary;
@@ -3972,10 +3998,22 @@ namespace WinSecurePC.Widget
             return SystemParameters.WorkArea;
         }
 
-        private void CaptureCurrentExpandedBoundsBeforeBanner()
+        private void ApplyWindowChromeForCurrentMode()
         {
-            if (_isBannerMode) return;
-            _wasFullScreenBeforeBanner = _isFullScreen;
+            WindowChrome chrome = new WindowChrome
+            {
+                CaptionHeight = 0,
+                CornerRadius = _isBannerMode ? new CornerRadius(8) : new CornerRadius(_isFullScreen ? 0 : 10),
+                GlassFrameThickness = new Thickness(0),
+                ResizeBorderThickness = (_isBannerMode || _isFullScreen) ? new Thickness(0) : new Thickness(6),
+                UseAeroCaptionButtons = false
+            };
+            WindowChrome.SetWindowChrome(this, chrome);
+        }
+
+        private void CaptureCurrentExpandedBounds()
+        {
+            if (_isBannerMode || _isHiddenInTray) return;
             if (!_isFullScreen && WindowState == WindowState.Normal)
             {
                 if (ActualWidth >= 860) _savedExpandedWidth = ActualWidth;
@@ -3993,31 +4031,130 @@ namespace WinSecurePC.Widget
             }
         }
 
-        public void ToggleBannerMode(bool bannerMode)
+        public void MinimizeToAlwaysOnTopBanner()
         {
-            if (bannerMode)
+            CaptureCurrentExpandedBounds();
+            if (_isFullScreen)
             {
-                CaptureCurrentExpandedBoundsBeforeBanner();
-                if (_isFullScreen)
-                {
-                    _isFullScreen = false;
-                    UpdateFullScreenButtonGlyph();
-                }
-                _isBannerMode = true;
-                // Clicking "Banner" ALWAYS auto-aligns the small banner to the bottom-right of the screen!
-                ApplyWindowModeLayout(false, true);
+                _isFullScreen = false;
+                UpdateFullScreenButtonGlyph();
             }
-            else
+
+            _isHiddenInTray = false;
+            _isBannerMode = true;
+            if (_uiTimer != null)
             {
-                bool restoreFullScreen = _wasFullScreenBeforeBanner;
-                _wasFullScreenBeforeBanner = false;
-                _isBannerMode = false;
-                ApplyWindowModeLayout(false, false);
-                if (restoreFullScreen && !_isFullScreen)
-                {
-                    ToggleFullScreenMode();
-                }
+                _uiTimer.Interval = TimeSpan.FromMilliseconds(750);
             }
+
+            // If traffic just started getting blocked within the last few seconds right before minimizing, begin flashing immediately
+            DateTime nowUtc = DateTime.UtcNow;
+            if ((nowUtc - _lastOutboundBlockDetectedUtc).TotalSeconds <= 4.0 && _outboundFlashUntilUtc < nowUtc)
+            {
+                _outboundFlashUntilUtc = nowUtc.AddSeconds(BlockFlashDurationSeconds);
+            }
+            if ((nowUtc - _lastInboundBlockDetectedUtc).TotalSeconds <= 4.0 && _inboundFlashUntilUtc < nowUtc)
+            {
+                _inboundFlashUntilUtc = nowUtc.AddSeconds(BlockFlashDurationSeconds);
+            }
+
+            _suppressSizeTracking = true;
+            try
+            {
+                if (IsVisible)
+                {
+                    Hide();
+                }
+                if (WindowState != WindowState.Normal)
+                {
+                    WindowState = WindowState.Normal;
+                }
+                // Minimize button shows movable Always-on-Top banner and MUST NOT show in the taskbar
+                ShowInTaskbar = false;
+                ApplyWindowChromeForCurrentMode();
+                ApplyWindowModeLayout(false, !_hasSavedBannerPosition);
+                Show();
+                EnsureMessageHwndForTray();
+            }
+            finally
+            {
+                _suppressSizeTracking = false;
+            }
+
+            SyncBannerFlashTimerState(true);
+        }
+
+        public void ExpandToMainWindow()
+        {
+            bool wasBannerOrHidden = _isBannerMode || _isHiddenInTray;
+            _isBannerMode = false;
+            _isHiddenInTray = false;
+            _lastTrayShowUtc = DateTime.UtcNow;
+            if (_uiTimer != null)
+            {
+                _uiTimer.Interval = TimeSpan.FromMilliseconds(1500);
+            }
+            ClearMinimizedBlockFlashAlert();
+
+            _suppressSizeTracking = true;
+            try
+            {
+                if (wasBannerOrHidden && IsVisible)
+                {
+                    Hide();
+                }
+                Topmost = false;
+                ShowInTaskbar = true;
+                ApplyWindowChromeForCurrentMode();
+                ApplyWindowModeLayout(!_hasSavedExpandedPosition, false);
+                Show();
+                if (WindowState == WindowState.Minimized)
+                {
+                    WindowState = WindowState.Normal;
+                }
+                EnsureMessageHwndForTray();
+            }
+            finally
+            {
+                _suppressSizeTracking = false;
+            }
+
+            if (!_initialAutoWidthApplied && !_isFullScreen)
+            {
+                _initialAutoWidthApplied = true;
+                AutoFitWindowWidthToDisplayedColumns(true);
+            }
+            else if (!_isFullScreen && !_hasSavedExpandedPosition)
+            {
+                AutoFitWindowWidthToDisplayedColumns(false);
+            }
+
+            Activate();
+        }
+
+        public void HideToSystemTray()
+        {
+            CaptureCurrentExpandedBounds();
+            if (_isFullScreen)
+            {
+                _isFullScreen = false;
+                UpdateFullScreenButtonGlyph();
+            }
+
+            _isBannerMode = false;
+            _isHiddenInTray = true;
+            if (_uiTimer != null)
+            {
+                _uiTimer.Interval = TimeSpan.FromMilliseconds(1500);
+            }
+            ClearMinimizedBlockFlashAlert();
+            ShowInTaskbar = false;
+            Hide();
+        }
+
+        public void RestoreToTaskbarAndActivate()
+        {
+            ExpandToMainWindow();
         }
 
         public void ToggleFullScreenMode()
@@ -4025,13 +4162,11 @@ namespace WinSecurePC.Widget
             _suppressSizeTracking = true;
             try
             {
-            if (_isBannerMode)
-            {
-                _isBannerMode = false;
-                _expandedRoot.Visibility = Visibility.Visible;
-                _bannerRoot.Visibility = Visibility.Collapsed;
-            }
-            Topmost = false;
+                if (_isHiddenInTray || _isBannerMode)
+                {
+                    ExpandToMainWindow();
+                }
+                Topmost = false;
 
                 Rect work = GetCurrentMonitorWorkArea();
                 if (!_isFullScreen)
@@ -4067,6 +4202,7 @@ namespace WinSecurePC.Widget
                     _savedExpandedTop = Top;
                     _hasSavedExpandedPosition = true;
                 }
+                ApplyWindowChromeForCurrentMode();
             }
             finally
             {
@@ -4083,10 +4219,48 @@ namespace WinSecurePC.Widget
             _expFullScreenBtn.ToolTip = _isFullScreen ? "Restore Window Size" : "Full Screen";
         }
 
-        public void MinimizeWindowToTaskbar()
+        private void UpdateBannerAutoSizeAndBounds(bool snapBottomRight)
         {
-            ShowInTaskbar = true;
-            WindowState = WindowState.Minimized;
+            if (!_isBannerMode || _outerBorder == null) return;
+            Rect work = GetCurrentMonitorWorkArea();
+
+            _outerBorder.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Size desired = _outerBorder.DesiredSize;
+            double bannerW = Math.Ceiling(WidgetTheme.ClampSafe(Math.Max(310.0, desired.Width + 4.0), 260.0, Math.Max(260.0, work.Width - 20.0)));
+            double bannerH = Math.Ceiling(WidgetTheme.ClampSafe(Math.Max(38.0, desired.Height + 2.0), 36.0, 46.0));
+
+            _suppressSizeTracking = true;
+            try
+            {
+                MinWidth = 0;
+                MinHeight = 0;
+                MaxWidth = double.PositiveInfinity;
+                MaxHeight = double.PositiveInfinity;
+
+                Width = bannerW;
+                Height = bannerH;
+                MinWidth = bannerW;
+                MinHeight = bannerH;
+                MaxHeight = bannerH + 4.0;
+
+                if (snapBottomRight || !_hasSavedBannerPosition)
+                {
+                    Left = WidgetTheme.ClampSafe(work.Right - bannerW - 16.0, work.Left + 8.0, work.Right - bannerW - 8.0);
+                    Top = WidgetTheme.ClampSafe(work.Bottom - bannerH - 16.0, work.Top + 8.0, work.Bottom - bannerH - 8.0);
+                    _savedBannerLeft = Left;
+                    _savedBannerTop = Top;
+                    _hasSavedBannerPosition = true;
+                }
+                else
+                {
+                    Left = WidgetTheme.ClampSafe(_savedBannerLeft, work.Left + 8.0, work.Right - bannerW - 8.0);
+                    Top = WidgetTheme.ClampSafe(_savedBannerTop, work.Top + 8.0, work.Bottom - bannerH - 8.0);
+                }
+            }
+            finally
+            {
+                _suppressSizeTracking = false;
+            }
         }
 
         private void ApplyWindowModeLayout(bool initialPlacement, bool snapBannerBottomRight)
@@ -4095,43 +4269,33 @@ namespace WinSecurePC.Widget
             _suppressSizeTracking = true;
             try
             {
-                // ONLY Compact Banner mode stays Always-on-Top; Main App Display is NEVER Topmost so opened windows aren't hidden behind it!
+                // Movable banner stays Always-on-Top; Main dashboard window is NEVER Topmost
                 Topmost = _isBannerMode;
 
                 if (_isBannerMode)
                 {
                     _outerBorder.CornerRadius = new CornerRadius(8);
-                    ResizeMode = ResizeMode.CanResize;
+                    _outerBorder.BorderThickness = new Thickness(1.2);
+                    ResizeMode = ResizeMode.NoResize;
                     _expandedRoot.Visibility = Visibility.Collapsed;
                     _bannerRoot.Visibility = Visibility.Visible;
-                    MinWidth = 480;
-                    MinHeight = 38;
-                    MaxHeight = 46;
-                    Width = WidgetTheme.ClampSafe(650, MinWidth, work.Width - 20);
-                    Height = 40;
-                    if (initialPlacement || snapBannerBottomRight)
-                    {
-                        // Auto-align compact single-row banner to the bottom-right of the screen (draggable anywhere afterwards)
-                        Left = WidgetTheme.ClampSafe(work.Right - Width - 16, work.Left + 8, work.Right - Width - 8);
-                        Top = WidgetTheme.ClampSafe(work.Bottom - Height - 16, work.Top + 8, work.Bottom - Height - 8);
-                    }
-                    else
-                    {
-                        Left = WidgetTheme.ClampSafe(Left, work.Left + 8, work.Right - Width - 8);
-                        Top = WidgetTheme.ClampSafe(Top, work.Top + 8, work.Bottom - Height - 8);
-                    }
+                    UpdateBannerAutoSizeAndBounds(snapBannerBottomRight);
                 }
                 else
                 {
                     double restoreW = _savedExpandedWidth;
                     double restoreH = _savedExpandedHeight;
                     _outerBorder.CornerRadius = new CornerRadius(10);
+                    _outerBorder.BorderThickness = new Thickness(1.2);
                     ResizeMode = ResizeMode.CanResize;
                     _bannerRoot.Visibility = Visibility.Collapsed;
                     _expandedRoot.Visibility = Visibility.Visible;
+                    MaxWidth = double.PositiveInfinity;
                     MaxHeight = double.PositiveInfinity;
                     double targetMinW = Math.Min(860, work.Width - 16);
                     double targetMinH = Math.Min(520, work.Height - 24);
+                    MinWidth = 0;
+                    MinHeight = 0;
                     Width = WidgetTheme.ClampSafe(restoreW, targetMinW, work.Width - 12);
                     Height = WidgetTheme.ClampSafe(restoreH, targetMinH, work.Height - 20);
                     MinWidth = targetMinW;
@@ -4163,19 +4327,22 @@ namespace WinSecurePC.Widget
 
         public void EnsureMessageHwndForTray()
         {
-            if (_trayHookRegistered) return;
             try
             {
-                _wmTaskbarCreated = RegisterWindowMessage("TaskbarCreated");
+                if (_wmTaskbarCreated == 0)
+                {
+                    _wmTaskbarCreated = RegisterWindowMessage("TaskbarCreated");
+                }
                 WindowInteropHelper helper = new WindowInteropHelper(this);
                 IntPtr hwnd = helper.EnsureHandle();
-                if (hwnd != IntPtr.Zero)
+                if (hwnd != IntPtr.Zero && (!_trayHookRegistered || _hookedHwnd != hwnd))
                 {
                     HwndSource src = HwndSource.FromHwnd(hwnd);
                     if (src != null)
                     {
                         src.AddHook(WndProcTrayHook);
                         _trayHookRegistered = true;
+                        _hookedHwnd = hwnd;
                     }
                 }
             }
@@ -4193,7 +4360,7 @@ namespace WinSecurePC.Widget
 
         private void ReassertSystemTrayIcon()
         {
-            if (_trayIcon == null || _forceExit) return;
+            if (_trayIcon == null || _forceExit || _suppressOsTrayIcons) return;
             try
             {
                 _trayIcon.Visible = false;
@@ -4204,27 +4371,28 @@ namespace WinSecurePC.Widget
 
         private void InitSystemTray()
         {
-            Forms.ContextMenuStrip menu = new Forms.ContextMenuStrip();
+            if (_suppressOsTrayIcons) return;
+
+            _trayContextMenu = new Forms.ContextMenuStrip();
             _trayStatusMenuItem = new Forms.ToolStripMenuItem("WinSecurePC Service: Checking...")
             {
                 Enabled = false
             };
-            menu.Items.Add(_trayStatusMenuItem);
-            menu.Items.Add("-");
-            menu.Items.Add("Open Tactical Widget", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { ShowWidgetWindow(false); })); });
-            menu.Items.Add("Compact SecurePC Banner", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { ShowWidgetWindow(true); })); });
-            menu.Items.Add("Open Logging & History", null, delegate
+            _trayContextMenu.Items.Add(_trayStatusMenuItem);
+            _trayContextMenu.Items.Add("-");
+            _trayContextMenu.Items.Add("Open WinSecurePC", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { ExpandToMainWindow(); })); });
+            _trayContextMenu.Items.Add("Open Logging & History", null, delegate
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    ShowWidgetWindow(false);
+                    ExpandToMainWindow();
                     SelectTab(2);
                 }));
             });
-            menu.Items.Add("-");
-            menu.Items.Add("Export CSV Log", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { OnExportCsvClicked(null, null); })); });
-            menu.Items.Add("-");
-            menu.Items.Add("Exit Tray Icon (Admin)", null, delegate
+            _trayContextMenu.Items.Add("-");
+            _trayContextMenu.Items.Add("Export CSV Log", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { OnExportCsvClicked(null, null); })); });
+            _trayContextMenu.Items.Add("-");
+            _trayContextMenu.Items.Add("Exit Tray Icon (Admin)", null, delegate
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
@@ -4240,7 +4408,7 @@ namespace WinSecurePC.Widget
             {
                 Icon = TrayShieldIconRenderer.CreateTrayIcon(ShieldVisualState.Enforcing),
                 Text = "WinSecurePC — Service Running",
-                ContextMenuStrip = menu,
+                ContextMenuStrip = _trayContextMenu,
                 Visible = true
             };
 
@@ -4250,7 +4418,7 @@ namespace WinSecurePC.Widget
                 {
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
-                        if (IsVisible && WindowState != WindowState.Minimized)
+                        if (!_isHiddenInTray && !_isBannerMode && IsVisible && WindowState != WindowState.Minimized)
                         {
                             if ((DateTime.UtcNow - _lastTrayShowUtc).TotalMilliseconds > 400)
                             {
@@ -4259,8 +4427,7 @@ namespace WinSecurePC.Widget
                         }
                         else
                         {
-                            _lastTrayShowUtc = DateTime.UtcNow;
-                            ShowWidgetWindow(_isBannerMode);
+                            ExpandToMainWindow();
                         }
                     }));
                 }
@@ -4269,12 +4436,14 @@ namespace WinSecurePC.Widget
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    _lastTrayShowUtc = DateTime.UtcNow;
-                    ShowWidgetWindow(_isBannerMode);
+                    ExpandToMainWindow();
                 }));
             };
 
-            SourceInitialized += delegate { EnsureMessageHwndForTray(); };
+            SourceInitialized += delegate
+            {
+                EnsureMessageHwndForTray();
+            };
 
             DispatcherTimer trayRetry = new DispatcherTimer(DispatcherPriority.Background, Dispatcher);
             trayRetry.Interval = TimeSpan.FromMilliseconds(2500);
@@ -4287,37 +4456,6 @@ namespace WinSecurePC.Widget
                 }
             };
             trayRetry.Start();
-        }
-
-        public void HideToSystemTray()
-        {
-            ShowInTaskbar = false;
-            Hide();
-        }
-
-        public void RestoreToTaskbarAndActivate()
-        {
-            ShowWidgetWindow(_isBannerMode);
-        }
-
-        private void ShowWidgetWindow(bool banner)
-        {
-            if (banner != _isBannerMode)
-            {
-                ToggleBannerMode(banner);
-            }
-            else
-            {
-                ApplyWindowModeLayout(false, banner);
-            }
-            ShowInTaskbar = true;
-            Show();
-            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-            if (!banner && !_isFullScreen && !_hasSavedExpandedPosition)
-            {
-                AutoFitWindowWidthToDisplayedColumns(false);
-            }
-            Activate();
         }
 
         private void UpdateTrayVisual(ShieldVisualState nextState)
@@ -4368,9 +4506,19 @@ namespace WinSecurePC.Widget
         {
             if (_uiTimer != null) _uiTimer.Stop();
             _showcaseServiceMode = true;
+            _hasBlockCounterBaseline = false;
+            _lastOutboundBlockDetectedUtc = DateTime.MinValue;
+            _lastInboundBlockDetectedUtc = DateTime.MinValue;
+            ClearMinimizedBlockFlashAlert();
             _lastSnapshot = sample;
             ApplySnapshotToUi();
             AutoFitWindowWidthToDisplayedColumns(true);
+        }
+
+        public void SimulateLiveSnapshotUpdateForVerification(TelemetrySnapshot updatedSnapshot)
+        {
+            _lastSnapshot = updatedSnapshot;
+            ApplySnapshotToUi();
         }
 
         private void ApplySnapshotToUi()
@@ -4434,8 +4582,20 @@ namespace WinSecurePC.Widget
                     : "Mode: Standalone Desktop Engine";
             }
 
-            UpdateTrayVisual(shieldState);
-            _bannerShieldHost.Content = TrayShieldIconRenderer.CreateVectorShieldGraphic(22, modeFg);
+            _steadyModeShieldBrush = modeFg;
+            _steadyTrayShieldState = shieldState;
+
+            EvaluateBlockedTrafficFlashTriggers(s);
+            bool activelyFlashingBanner = _isBannerMode && (DateTime.UtcNow < _outboundFlashUntilUtc || DateTime.UtcNow < _inboundFlashUntilUtc);
+            if (!activelyFlashingBanner)
+            {
+                UpdateTrayVisual(shieldState);
+                if (_bannerShieldHost != null && !ReferenceEquals(_lastBannerShieldBrush, modeFg))
+                {
+                    _lastBannerShieldBrush = modeFg;
+                    _bannerShieldHost.Content = TrayShieldIconRenderer.CreateVectorShieldGraphic(20, modeFg);
+                }
+            }
             _expShieldHost.Content = TrayShieldIconRenderer.CreateVectorShieldGraphic(28, modeFg);
 
             _expModeText.Text = modeLabel;
@@ -4470,22 +4630,29 @@ namespace WinSecurePC.Widget
             _expProfileText.Foreground = profFwOn ? WidgetTheme.BrushEmerald : WidgetTheme.BrushCrimson;
             _expProfileBadge.BorderBrush = profFwOn ? WidgetTheme.BrushBorder : WidgetTheme.BrushCrimson;
 
-            _bannerActiveVal.Text = string.Format("Active: {0}", s.ActiveAllowedConnections);
-            _bannerOutBlockVal.Text = string.Format("OUT: {0}", s.TotalBlockedOutbound);
-            _bannerInBlockVal.Text = string.Format("IN: {0}", s.TotalBlockedInbound);
-            _bannerNicIpText.Text = !string.IsNullOrEmpty(localIp)
-                ? string.Format("{0} · {1}", nicName, localIp)
-                : nicName;
-            _bannerRxSpeedText.Text = rxTxt;
-            _bannerTxSpeedText.Text = txTxt;
-            if (_bannerNicSpeedPill != null)
+            string fwBannerText = profFwOn
+                ? string.Format("FW: {0}", activeProf)
+                : string.Format("FW: {0} (OFF)", activeProf);
+            string activeBannerText = string.Format("Active: {0}", s.ActiveAllowedConnections);
+            string outBannerText = string.Format("Out: {0}", s.TotalBlockedOutbound);
+            string inBannerText = string.Format("In: {0}", s.TotalBlockedInbound);
+
+            _bannerFwVal.Text = fwBannerText;
+            _bannerFwVal.Foreground = profFwOn ? WidgetTheme.BrushCyan : WidgetTheme.BrushCrimson;
+            _bannerActiveVal.Text = activeBannerText;
+            _bannerOutBlockVal.Text = outBannerText;
+            _bannerInBlockVal.Text = inBannerText;
+
+            string nextBannerSig = string.Concat(fwBannerText, "|", activeBannerText, "|", outBannerText, "|", inBannerText);
+            if (!string.Equals(_lastBannerTextSig, nextBannerSig, StringComparison.Ordinal))
             {
-                _bannerNicSpeedPill.ToolTip = string.Format("Interface: {0}\nLocal IP: {1}\nTransfer Speeds: {2}  {3}",
-                    nicName,
-                    string.IsNullOrEmpty(localIp) ? "—" : localIp,
-                    rxTxt,
-                    txTxt);
+                _lastBannerTextSig = nextBannerSig;
+                if (_isBannerMode)
+                {
+                    UpdateBannerAutoSizeAndBounds(false);
+                }
             }
+            SyncBannerFlashTimerState(false);
 
             _cardAllowedVal.Text = s.ActiveAllowedConnections.ToString("N0");
             _cardAllowedSub.Text = string.Format("{0:N0} sessions logged", s.TotalTrackedSession);
@@ -4819,8 +4986,8 @@ namespace WinSecurePC.Widget
         public void SaveRenderedPng(string filePath)
         {
             UpdateLayout();
-            int pxW = (int)Math.Max(320, Math.Round(ActualWidth));
-            int pxH = (int)Math.Max(32, Math.Round(ActualHeight));
+            int pxW = (int)Math.Max(120, Math.Round(ActualWidth));
+            int pxH = (int)Math.Max(24, Math.Round(ActualHeight));
 
             RenderTargetBitmap rtb = new RenderTargetBitmap(pxW, pxH, 96, 96, PixelFormats.Pbgra32);
             rtb.Render(_outerBorder);
@@ -4846,15 +5013,278 @@ namespace WinSecurePC.Widget
             }
         }
 
+        private void EvaluateBlockedTrafficFlashTriggers(TelemetrySnapshot s)
+        {
+            if (s == null || string.Equals(s.EngineMode, "STARTING", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            long maxSeq = 0;
+            if (s.RecentBlockedEvents != null)
+            {
+                for (int i = 0; i < s.RecentBlockedEvents.Count; i++)
+                {
+                    FirewallEventRecord ev = s.RecentBlockedEvents[i];
+                    if (ev != null && ev.Sequence > maxSeq) maxSeq = ev.Sequence;
+                }
+            }
+
+            if (!_hasBlockCounterBaseline)
+            {
+                _hasBlockCounterBaseline = true;
+                _prevTotalBlockedOutbound = s.TotalBlockedOutbound;
+                _prevTotalBlockedInbound = s.TotalBlockedInbound;
+                _prevMaxBlockedEventSeq = maxSeq;
+                return;
+            }
+
+            // Handle service/engine restart gracefully if counters reset below baseline
+            if (s.TotalBlockedOutbound < _prevTotalBlockedOutbound || s.TotalBlockedInbound < _prevTotalBlockedInbound)
+            {
+                _prevTotalBlockedOutbound = s.TotalBlockedOutbound;
+                _prevTotalBlockedInbound = s.TotalBlockedInbound;
+                _prevMaxBlockedEventSeq = maxSeq;
+            }
+
+            bool newOutBlock = s.TotalBlockedOutbound > _prevTotalBlockedOutbound;
+            bool newInBlock = s.TotalBlockedInbound > _prevTotalBlockedInbound;
+
+            if (s.RecentBlockedEvents != null && maxSeq > _prevMaxBlockedEventSeq)
+            {
+                for (int i = 0; i < s.RecentBlockedEvents.Count; i++)
+                {
+                    FirewallEventRecord ev = s.RecentBlockedEvents[i];
+                    if (ev == null || ev.Sequence <= _prevMaxBlockedEventSeq) continue;
+                    if (ev.IsOutboundBlock || string.Equals(ev.Direction, "OUT", StringComparison.OrdinalIgnoreCase))
+                        newOutBlock = true;
+                    else
+                        newInBlock = true;
+                }
+            }
+
+            _prevTotalBlockedOutbound = s.TotalBlockedOutbound;
+            _prevTotalBlockedInbound = s.TotalBlockedInbound;
+            if (maxSeq > _prevMaxBlockedEventSeq) _prevMaxBlockedEventSeq = maxSeq;
+
+            DateTime nowUtc = DateTime.UtcNow;
+            if (newOutBlock)
+            {
+                _lastOutboundBlockDetectedUtc = nowUtc;
+                if (_isBannerMode)
+                {
+                    _outboundFlashUntilUtc = nowUtc.AddSeconds(BlockFlashDurationSeconds);
+                }
+            }
+            if (newInBlock)
+            {
+                _lastInboundBlockDetectedUtc = nowUtc;
+                if (_isBannerMode)
+                {
+                    _inboundFlashUntilUtc = nowUtc.AddSeconds(BlockFlashDurationSeconds);
+                }
+            }
+        }
+
+        private void ClearMinimizedBlockFlashAlert()
+        {
+            _outboundFlashUntilUtc = DateTime.MinValue;
+            _inboundFlashUntilUtc = DateTime.MinValue;
+            if (_bannerFlashTimer != null && _bannerFlashTimer.IsEnabled)
+            {
+                _bannerFlashTimer.Stop();
+            }
+            ResetBannerFlashVisualsToCalm();
+        }
+
+        private void SyncBannerFlashTimerState(bool resetPhase)
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            bool flashOut = _isBannerMode && nowUtc < _outboundFlashUntilUtc;
+            bool flashIn = _isBannerMode && nowUtc < _inboundFlashUntilUtc;
+
+            if (!flashOut && !flashIn)
+            {
+                if (_bannerFlashTimer != null && _bannerFlashTimer.IsEnabled)
+                {
+                    _bannerFlashTimer.Stop();
+                }
+                ResetBannerFlashVisualsToCalm();
+                return;
+            }
+
+            if (_bannerFlashTimer != null)
+            {
+                // Slightly brisker step interval when alternating both Outbound (Crimson) & Inbound (Amber) beats
+                TimeSpan targetInterval = (flashOut && flashIn)
+                    ? TimeSpan.FromMilliseconds(190)
+                    : TimeSpan.FromMilliseconds(220);
+                if (_bannerFlashTimer.Interval != targetInterval)
+                {
+                    _bannerFlashTimer.Interval = targetInterval;
+                }
+                if (resetPhase || !_bannerFlashTimer.IsEnabled)
+                {
+                    _bannerFlashTick = -1;
+                    OnBannerFlashTick();
+                    _bannerFlashTimer.Start();
+                }
+            }
+        }
+
+        public void StepBannerFlashForVerification()
+        {
+            OnBannerFlashTick();
+        }
+
+        private void OnBannerFlashTick()
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            bool flashOut = _isBannerMode && nowUtc < _outboundFlashUntilUtc;
+            bool flashIn = _isBannerMode && nowUtc < _inboundFlashUntilUtc;
+
+            if (!flashOut && !flashIn)
+            {
+                if (_bannerFlashTimer != null && _bannerFlashTimer.IsEnabled)
+                {
+                    _bannerFlashTimer.Stop();
+                }
+                ResetBannerFlashVisualsToCalm();
+                return;
+            }
+
+            _bannerFlashTick = (_bannerFlashTick + 1) & 0x3FFFFFFF;
+
+            bool outLit = false;
+            bool inLit = false;
+            if (flashOut && flashIn)
+            {
+                // Dual-direction strobe: Crimson Red beat -> brief dark gap -> Amber Gold beat -> brief dark gap
+                int phase = _bannerFlashTick % 4;
+                outLit = (phase == 0);
+                inLit = (phase == 2);
+            }
+            else if (flashOut)
+            {
+                outLit = (_bannerFlashTick % 2) == 0;
+            }
+            else if (flashIn)
+            {
+                inLit = (_bannerFlashTick % 2) == 0;
+            }
+
+            // 1. Outbound block indicator (Crimson Red)
+            if (_bannerOutBlockPill != null && _bannerOutBlockVal != null)
+            {
+                if (flashOut)
+                {
+                    _bannerOutBlockPill.Background = outLit ? WidgetTheme.BrushCrimsonFlashFill : WidgetTheme.BrushCrimsonDim;
+                    _bannerOutBlockPill.BorderBrush = outLit ? WidgetTheme.BrushCrimsonBright : WidgetTheme.BrushBorder;
+                    _bannerOutBlockVal.Foreground = outLit ? Brushes.White : WidgetTheme.BrushCrimson;
+                }
+                else
+                {
+                    _bannerOutBlockPill.Background = Brushes.Transparent;
+                    _bannerOutBlockPill.BorderBrush = Brushes.Transparent;
+                    _bannerOutBlockVal.Foreground = WidgetTheme.BrushCrimson;
+                }
+            }
+
+            // 2. Inbound block indicator (Amber Gold)
+            if (_bannerInBlockPill != null && _bannerInBlockVal != null)
+            {
+                if (flashIn)
+                {
+                    _bannerInBlockPill.Background = inLit ? WidgetTheme.BrushAmberFlashFill : WidgetTheme.BrushAmberDim;
+                    _bannerInBlockPill.BorderBrush = inLit ? WidgetTheme.BrushAmberBright : WidgetTheme.BrushBorder;
+                    _bannerInBlockVal.Foreground = inLit ? WidgetTheme.BrushFlashDarkText : WidgetTheme.BrushAmber;
+                }
+                else
+                {
+                    _bannerInBlockPill.Background = Brushes.Transparent;
+                    _bannerInBlockPill.BorderBrush = Brushes.Transparent;
+                    _bannerInBlockVal.Foreground = WidgetTheme.BrushAmber;
+                }
+            }
+
+            // 3. Outer HUD border, subtle surface glow, banner shield & tray icon pulse in the active block color
+            if (_outerBorder != null)
+            {
+                if (outLit)
+                {
+                    _outerBorder.BorderBrush = WidgetTheme.BrushCrimsonBright;
+                    _outerBorder.Background = WidgetTheme.BrushBannerCrimsonTintBg;
+                    SetBannerShieldBrush(WidgetTheme.BrushCrimsonBright);
+                    UpdateTrayVisual(ShieldVisualState.BlockedOutboundAlert);
+                }
+                else if (inLit)
+                {
+                    _outerBorder.BorderBrush = WidgetTheme.BrushAmberBright;
+                    _outerBorder.Background = WidgetTheme.BrushBannerAmberTintBg;
+                    SetBannerShieldBrush(WidgetTheme.BrushAmberBright);
+                    UpdateTrayVisual(ShieldVisualState.BlockedInboundAlert);
+                }
+                else
+                {
+                    _outerBorder.BorderBrush = WidgetTheme.BrushBorder;
+                    _outerBorder.Background = WidgetTheme.BrushWindowBg;
+                    SetBannerShieldBrush(_steadyModeShieldBrush);
+                    UpdateTrayVisual(_steadyTrayShieldState);
+                }
+            }
+        }
+
+        private void SetBannerShieldBrush(SolidColorBrush targetBrush)
+        {
+            if (_bannerShieldHost == null || targetBrush == null) return;
+            if (!ReferenceEquals(_lastBannerShieldBrush, targetBrush))
+            {
+                _lastBannerShieldBrush = targetBrush;
+                _bannerShieldHost.Content = TrayShieldIconRenderer.CreateVectorShieldGraphic(20, targetBrush);
+            }
+        }
+
+        private void ResetBannerFlashVisualsToCalm()
+        {
+            if (_bannerOutBlockPill != null)
+            {
+                _bannerOutBlockPill.Background = Brushes.Transparent;
+                _bannerOutBlockPill.BorderBrush = Brushes.Transparent;
+            }
+            if (_bannerOutBlockVal != null)
+            {
+                _bannerOutBlockVal.Foreground = WidgetTheme.BrushCrimson;
+            }
+            if (_bannerInBlockPill != null)
+            {
+                _bannerInBlockPill.Background = Brushes.Transparent;
+                _bannerInBlockPill.BorderBrush = Brushes.Transparent;
+            }
+            if (_bannerInBlockVal != null)
+            {
+                _bannerInBlockVal.Foreground = WidgetTheme.BrushAmber;
+            }
+            if (_outerBorder != null)
+            {
+                _outerBorder.Background = WidgetTheme.BrushWindowBg;
+                _outerBorder.BorderBrush = WidgetTheme.BrushBorderBright;
+            }
+            SetBannerShieldBrush(_steadyModeShieldBrush);
+            UpdateTrayVisual(_steadyTrayShieldState);
+        }
+
         private void CleanupResourcesOnExit()
         {
             if (_uiTimer != null) _uiTimer.Stop();
+            if (_bannerFlashTimer != null) _bannerFlashTimer.Stop();
             if (_trayIcon != null)
             {
                 try
                 {
                     _trayIcon.Visible = false;
+                    System.Drawing.Icon ic = _trayIcon.Icon;
                     _trayIcon.Dispose();
+                    if (ic != null) ic.Dispose();
                 }
                 catch { }
                 _trayIcon = null;

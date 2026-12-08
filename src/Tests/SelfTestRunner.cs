@@ -17,7 +17,7 @@ namespace WinSecurePC.Tests
                 string baseDir = Directory.GetParent(exeDir).FullName;
                 string geoPath = Path.Combine(baseDir, "data", "geoip.bin");
 
-                AssertEq("1.2.5", AppConstants.Version, "Semantic version patch bump v1.2.5");
+                AssertEq("1.2.9", AppConstants.Version, "Semantic version patch bump v1.2.9");
                 NetworkProfileInspector npi = new NetworkProfileInspector();
                 npi.SampleNow();
                 LiveNetworkSummary liveNet = npi.GetLatestSummary();
@@ -54,7 +54,7 @@ namespace WinSecurePC.Tests
                 Assert(NetworkRuleMatcher.ClassifyQuickBlockInput("203.0.113.99/24", out kind, out norm, out err) && kind == "Cidr" && norm == "203.0.113.0/24", "IPv4 CIDR canonicalization");
                 Assert(NetworkRuleMatcher.ClassifyQuickBlockInput("2001:db8:abcd::/48", out kind, out norm, out err) && kind == "Cidr", "IPv6 CIDR parse");
                 Assert(NetworkRuleMatcher.ClassifyQuickBlockInput("198.51.100.10-198.51.100.50", out kind, out norm, out err) && kind == "IpRange" && norm == "198.51.100.10-198.51.100.50", "IPv4 range parse");
-                Assert(NetworkRuleMatcher.ClassifyQuickBlockInput("*.gpm-ssp.example.org", out kind, out norm, out err) && kind == "Domain" && norm == "gpm-ssp.example.org", "Wildcard domain parse");
+                Assert(NetworkRuleMatcher.ClassifyQuickBlockInput("*.ad-sync.example.org", out kind, out norm, out err) && kind == "Domain" && norm == "ad-sync.example.org", "Wildcard domain parse");
                 Assert(!NetworkRuleMatcher.ClassifyQuickBlockInput("127.0.0.1", out kind, out norm, out err), "Loopback IP rejected");
                 Assert(!NetworkRuleMatcher.ClassifyQuickBlockInput("127.0.0.0/8", out kind, out norm, out err), "Loopback CIDR rejected");
                 Assert(!NetworkRuleMatcher.ClassifyQuickBlockInput("0.0.0.0/0", out kind, out norm, out err), "0.0.0.0/0 rejected");

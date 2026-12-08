@@ -1601,7 +1601,7 @@ namespace WinSecurePC.Core
                     {
                         try
                         {
-                            // A. Targeted time-window queries around every blocked/alerted flow timestamp so historical blocks (e.g. 11:54 AM yahoo.com -> gpm-ssp.ru) are ALWAYS found!
+                            // A. Targeted time-window queries around every blocked/alerted flow timestamp so historical blocks (e.g. news-portal.example.com -> rtb-pixel.example.ru) are ALWAYS found!
                             if (targetFlowLocals != null)
                             {
                                 for (int t = 0; t < targetFlowLocals.Count; t++)

@@ -50,7 +50,6 @@ namespace WinSecurePC.Widget
         [STAThread]
         private static int Main(string[] args)
         {
-            bool bannerMode = false;
             bool trayOnlyLaunch = false;
             string verifyScreenshotsDir = null;
 
@@ -98,10 +97,6 @@ namespace WinSecurePC.Widget
                     {
                         return RunElevatedFirewallCommand(args, i + 1);
                     }
-                    else if (string.Equals(args[i], "--banner", StringComparison.OrdinalIgnoreCase))
-                    {
-                        bannerMode = true;
-                    }
                     else if (string.Equals(args[i], "--startup", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
                     {
@@ -128,7 +123,7 @@ namespace WinSecurePC.Widget
             {
                 Application verifyApp = new Application();
                 verifyApp.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                MainWidgetWindow verifyWin = new MainWidgetWindow(baseDir, false, false);
+                MainWidgetWindow verifyWin = new MainWidgetWindow(baseDir, false, true);
                 verifyWin.Loaded += delegate
                 {
                     RunAutomatedVisualCapture(verifyWin, verifyScreenshotsDir);
@@ -200,7 +195,7 @@ namespace WinSecurePC.Widget
 
                 Application app = new Application();
                 app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                MainWidgetWindow win = new MainWidgetWindow(baseDir, bannerMode, trayOnlyLaunch);
+                MainWidgetWindow win = new MainWidgetWindow(baseDir, trayOnlyLaunch);
 
                 if (showSignal != null)
                 {
@@ -282,8 +277,8 @@ namespace WinSecurePC.Widget
             QuickBlockDialog qbWin = null;
             AdminPasswordDialog authWin = null;
             VirusTotalWindow vtWin = null;
-            double preBannerW = 0;
-            double preBannerH = 0;
+            double preCloseW = 0;
+            double preCloseH = 0;
 
             stepTimer.Interval = TimeSpan.FromMilliseconds(240);
             stepTimer.Tick += delegate
@@ -293,27 +288,73 @@ namespace WinSecurePC.Widget
                 {
                     win.InjectVerificationSampleSnapshot(showcase);
                     win.SetLoggingShowcaseRows(sampleLogs, sLocal, eLocal, true);
-                    preBannerW = win.Width;
-                    preBannerH = win.Height;
-                    win.ToggleBannerMode(true);
+                    preCloseW = win.Width;
+                    preCloseH = win.Height;
+                    win.MinimizeToAlwaysOnTopBanner();
                 }
                 else if (step == 2)
                 {
-                    if (!win.Topmost)
+                    if (!win.IsVisible || !win.Topmost || win.ShowInTaskbar)
                     {
-                        throw new InvalidOperationException("Compact Banner mode must stay Always-on-Top (Topmost = true)!");
+                        throw new InvalidOperationException("Minimize-to-Banner mode must be visible, Always-on-Top (Topmost = true), and NOT in taskbar (ShowInTaskbar = false)!");
+                    }
+                    if (win.IsOutboundBlockFlashing || win.IsInboundBlockFlashing)
+                    {
+                        throw new InvalidOperationException("Calm minimized banner must not flash before new traffic is blocked!");
                     }
                     win.SaveRenderedPng(Path.Combine(outDir, "01-compact-securepc-banner.png"));
-                    win.ToggleBannerMode(false);
-                    if (win.Topmost)
+
+                    // Verify Outbound Blocked Traffic flashes Crimson Red when minimized
+                    showcase.TotalBlockedOutbound = 10;
+                    win.SimulateLiveSnapshotUpdateForVerification(showcase);
+                    if (!win.IsOutboundBlockFlashing || win.IsInboundBlockFlashing)
                     {
-                        throw new InvalidOperationException("Main App Display must NOT be Topmost (Topmost = false)!");
+                        throw new InvalidOperationException("Outbound blocked traffic while minimized must trigger Outbound Crimson flashing!");
                     }
-                    if (Math.Abs(win.Width - preBannerW) > 2.0 || Math.Abs(win.Height - preBannerH) > 2.0)
+                    string flashScratchDir = Environment.GetEnvironmentVariable("WINSECUREPC_FLASH_VERIFY_DIR");
+                    if (!string.IsNullOrEmpty(flashScratchDir))
+                    {
+                        win.SaveRenderedPng(Path.Combine(flashScratchDir, "verify-flash-outbound-crimson.png"));
+                    }
+
+                    // Verify Inbound Blocked Traffic also triggers Inbound Amber flashing (dual alternating strobe when both active)
+                    showcase.TotalBlockedInbound = 43;
+                    win.SimulateLiveSnapshotUpdateForVerification(showcase);
+                    if (!win.IsOutboundBlockFlashing || !win.IsInboundBlockFlashing)
+                    {
+                        throw new InvalidOperationException("Inbound blocked traffic while minimized must trigger Inbound Amber flashing!");
+                    }
+                    win.StepBannerFlashForVerification(); // phase 1 (gap)
+                    win.StepBannerFlashForVerification(); // phase 2 (Amber lit)
+                    if (!string.IsNullOrEmpty(flashScratchDir))
+                    {
+                        win.SaveRenderedPng(Path.Combine(flashScratchDir, "verify-flash-inbound-amber.png"));
+                    }
+
+                    // Restore baseline showcase counts
+                    showcase.TotalBlockedOutbound = 9;
+                    showcase.TotalBlockedInbound = 42;
+
+                    // Also verify 'X' sends program to System Tray only (hidden from desktop & taskbar) and clears flash
+                    win.HideToSystemTray();
+                    if (win.IsVisible || win.ShowInTaskbar || win.IsOutboundBlockFlashing || win.IsInboundBlockFlashing)
+                    {
+                        throw new InvalidOperationException("Close ('X') must send program to System Tray only (hidden & ShowInTaskbar = false)!");
+                    }
+
+                    // Verify expanding back restores previous main window dimensions and ShowInTaskbar = true
+                    win.InjectVerificationSampleSnapshot(showcase);
+                    win.MinimizeToAlwaysOnTopBanner();
+                    win.ExpandToMainWindow();
+                    if (!win.IsVisible || win.Topmost || !win.ShowInTaskbar)
+                    {
+                        throw new InvalidOperationException("Expanded Main App Display must be visible with Topmost = false and ShowInTaskbar = true!");
+                    }
+                    if (Math.Abs(win.Width - preCloseW) > 2.0 || Math.Abs(win.Height - preCloseH) > 2.0)
                     {
                         throw new InvalidOperationException(string.Format(
-                            "Expand failed to restore previous window size: expected {0}x{1}, got {2}x{3}",
-                            preBannerW, preBannerH, win.Width, win.Height));
+                            "Restore failed to preserve previous window size: expected {0}x{1}, got {2}x{3}",
+                            preCloseW, preCloseH, win.Width, win.Height));
                     }
                     win.SelectTab(0);
                 }
@@ -354,7 +395,7 @@ namespace WinSecurePC.Widget
                 {
                     win.SaveRenderedPng(Path.Combine(outDir, "11-expanded-forensics.png"));
                     // Collapse unrelated legs (reg_0, web_1 -> net_1, child_0) into chrome.exe (+4 folded),
-                    // resize adframe_0 card, and save the focused Yahoo -> Ad Frame -> gpm-ssp.ru leg as a photo!
+                    // resize adframe_0 card, and save the focused news-portal.example.com -> Ad Frame -> rtb-pixel.example.ru leg as a photo!
                     win.CollapseForensicGraphLegShowcase("reg_0");
                     win.CollapseForensicGraphLegShowcase("web_1");
                     win.CollapseForensicGraphLegShowcase("child_0");

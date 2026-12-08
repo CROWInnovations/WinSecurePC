@@ -11,7 +11,7 @@ namespace WinSecurePC.Core
 {
     public static class AppConstants
     {
-        public const string Version = "1.2.5";
+        public const string Version = "1.2.9";
         public const string ProductName = "WinSecurePC";
         public const string ServiceName = "WinSecurePCService";
         public const string PipeName = "WinSecurePC.Control.v1";
@@ -323,7 +323,7 @@ namespace WinSecurePC.Core
                 }
             }
 
-            // 1. CIDR notation: IPv4 or IPv6 (e.g. 96.46.186.0/24 or 2001:db8::/32)
+            // 1. CIDR notation: IPv4 or IPv6 (e.g. 203.0.113.0/24 or 2001:db8::/32)
             if (s.Contains("/"))
             {
                 uint low4, high4;
@@ -355,7 +355,7 @@ namespace WinSecurePC.Core
                 return false;
             }
 
-            // 2. Explicit IPv4 Range: startIp-endIp (e.g. 96.46.186.1-96.46.186.255)
+            // 2. Explicit IPv4 Range: startIp-endIp (e.g. 198.51.100.1-198.51.100.255)
             if (s.Contains("-"))
             {
                 uint rLow, rHigh;
@@ -398,7 +398,7 @@ namespace WinSecurePC.Core
                 return true;
             }
 
-            // 4. Domain or TLD (e.g. gpm-ssp.ru, *.gpm-ssp.ru, .ru)
+            // 4. Domain or TLD (e.g. ad-sync.example.ru, *.ad-sync.example.ru, .ru)
             string dom = s.Trim().TrimEnd('.').ToLowerInvariant();
             if (dom.StartsWith("*."))
             {

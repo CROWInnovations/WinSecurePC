@@ -210,7 +210,7 @@ namespace WinSecurePC.Widget
 
             _apiKeyBox = new PasswordBox
             {
-                Password = _showcaseMode ? "********************************" : VirusTotalClient.LoadConfiguredApiKey(),
+                Password = _showcaseMode ? "" : VirusTotalClient.LoadConfiguredApiKey(),
                 Background = WidgetTheme.BrushInputBg,
                 Foreground = WidgetTheme.BrushTextPrimary,
                 CaretBrush = WidgetTheme.BrushCyan,
