@@ -102,7 +102,7 @@ namespace WinSecurePC.Widget
 
             TextBlock examples = new TextBlock
             {
-                Text = "Supported formats:\n• Single IP: 198.51.100.42  or  2001:db8::1\n• CIDR Subnet: 203.0.113.0/24  or  2001:db8::/32\n• IP Range: 198.51.100.1-198.51.100.255\n• Domain / TLD: ad-sync.example.ru  or  .xyz",
+                Text = "Supported formats (anti-lockout protected):\n• Single IP: 198.51.100.42  or  2001:db8::1\n• CIDR Subnet (>= /16 IPv4 · >= /48 IPv6): 203.0.113.0/24  or  2001:db8:abcd::/48\n• IP Range (max 65,536 hosts): 198.51.100.1-198.51.100.255\n• Domain / TLD: ad-sync.example.ru  or  .xyz",
                 Foreground = WidgetTheme.BrushTextSecondary,
                 FontFamily = WidgetTheme.FontMono,
                 FontSize = 11.2,

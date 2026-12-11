@@ -40,9 +40,12 @@ namespace WinSecurePC.Core
         public bool NeedsElevation { get; set; }
         public string AdminTicket { get; set; }
         public string Message { get; set; }
+        public string ExtraMeta { get; set; }
         public TelemetrySnapshot Snapshot { get; set; }
         public TlsCertInspectionReport CertReport { get; set; }
         public ProcessForensicReport ForensicReport { get; set; }
+        public AccessTopologyReport AccessReport { get; set; }
+        public SoftwareLogsOverviewReport SoftwareLogsReport { get; set; }
         public List<ConnectionRecord> SearchResults { get; set; }
     }
 
@@ -214,7 +217,11 @@ namespace WinSecurePC.Core
                 case "SEARCH_HISTORY":
                 case "VERIFY_CERT":
                 case "INVESTIGATE_PROCESS":
+                case "GET_ACCESS_TOPOLOGY":
+                case "GET_SOFTWARE_LOGS":
+                case "VERIFY_PQC_VAULT":
                 case "EXPORT_CSV":
+                case "ACK_ALERTS":
                 case "AUTH_ADMIN":
                     return true;
                 default:
@@ -564,6 +571,23 @@ namespace WinSecurePC.Core
                         engine.ClearAllLogs();
                         return new IpcResponse { Ok = true, Message = "Cleared connection and blocked event logs.", Snapshot = engine.GetSnapshot() };
 
+                    case "ACK_ALERTS":
+                        string ackIso = engine.AckUnreadAlerts();
+                        return new IpcResponse { Ok = true, Message = "Acknowledged unread alerts (" + DateTime.Now.ToString("HH:mm:ss") + ").", ExtraMeta = ackIso, Snapshot = engine.GetSnapshot() };
+
+                    case "ADD_IGNORE_RULE":
+                        string igMsg;
+                        int igPid = req.Minutes;
+                        int igPort = 0;
+                        int.TryParse(req.ServiceFilter ?? "0", out igPort);
+                        bool igOk = engine.AddIgnoreNoiseRule(igPid, req.Key, req.Value, igPort, req.DomainFilter, req.Extra, out igMsg);
+                        return new IpcResponse { Ok = igOk, Message = igMsg, Snapshot = engine.GetSnapshot() };
+
+                    case "REMOVE_IGNORE_RULE":
+                        string remIgMsg;
+                        bool remIgOk = engine.RemoveIgnoreNoiseRule(req.Key, out remIgMsg);
+                        return new IpcResponse { Ok = remIgOk, Message = remIgMsg, Snapshot = engine.GetSnapshot() };
+
                     case "EXPORT_CSV":
                         string savedPath = engine.ExportLogsCsv(req.Value);
                         return new IpcResponse { Ok = true, Message = savedPath, Snapshot = engine.GetSnapshot() };
@@ -587,6 +611,70 @@ namespace WinSecurePC.Core
                             Ok = true,
                             ForensicReport = fRep,
                             Message = "Forensic investigation completed for " + (fRep != null ? fRep.ProcessName : "process")
+                        };
+
+                    case "GET_ACCESS_TOPOLOGY":
+                        AccessTopologyReport accRep = engine.GetAccessTopology(req.Key, req.StartIso, req.EndIso, req.BoolFlag);
+                        return new IpcResponse
+                        {
+                            Ok = true,
+                            AccessReport = accRep,
+                            Message = accRep != null ? accRep.StatusNote : "Access topology ready"
+                        };
+
+                    case "VERIFY_PQC_VAULT":
+                        string pqcMsg;
+                        bool pqcOk = engine.VerifyPqcVaultNow(out pqcMsg);
+                        return new IpcResponse
+                        {
+                            Ok = pqcOk,
+                            Message = pqcMsg,
+                            Snapshot = engine.GetSnapshot()
+                        };
+
+                    case "GET_SOFTWARE_LOGS":
+                        SoftwareLogsOverviewReport logsOverview = engine.GetSoftwareLogsOverview(req.Key, req.Minutes > 0 ? req.Minutes : 300);
+                        return new IpcResponse
+                        {
+                            Ok = true,
+                            SoftwareLogsReport = logsOverview,
+                            Message = logsOverview != null ? logsOverview.TotalFootprintSummary : "Ready"
+                        };
+
+                    case "SAVE_LOG_POLICY":
+                        int maxMb = 50, retDays = 90, maxRot = 14;
+                        int.TryParse(req.Key ?? "50", out maxMb);
+                        int.TryParse(req.Value ?? "90", out retDays);
+                        int.TryParse(req.Extra ?? "14", out maxRot);
+                        bool doGzip = req.BoolFlag;
+                        bool doJsonl = string.Equals(req.ServiceFilter, "1", StringComparison.Ordinal);
+                        bool suppressLoop = !string.Equals(req.DirFilter, "0", StringComparison.Ordinal);
+                        SoftwareLogsOverviewReport savedPolRep = engine.SaveSoftwareLogPolicy(
+                            new SoftwareLogPolicyConfig
+                            {
+                                MaxSizeMb = maxMb,
+                                RetentionDays = retDays,
+                                MaxRotations = maxRot,
+                                CompressArchives = doGzip,
+                                WriteJsonlMirror = doJsonl,
+                                SuppressLoopbackNoise = suppressLoop
+                            },
+                            req.DomainFilter);
+                        return new IpcResponse
+                        {
+                            Ok = true,
+                            SoftwareLogsReport = savedPolRep,
+                            Message = string.Format("Saved WinSecurePC Software Log Policy ({0} MB max · {1}d retention · {2} archives).", maxMb, retDays, maxRot)
+                        };
+
+                    case "ROTATE_LOGS_NOW":
+                        string rotMsg;
+                        SoftwareLogsOverviewReport rotRep = engine.RotateSoftwareLogsNow(req.Key, out rotMsg);
+                        return new IpcResponse
+                        {
+                            Ok = true,
+                            SoftwareLogsReport = rotRep,
+                            Message = rotMsg
                         };
 
                     case "SEARCH_HISTORY":

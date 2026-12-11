@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Offline native build script for WinSecurePC (compiles Core DLL, Windows Service, WPF Desktop Widget, and Self-Tests).
-  Stages any running/locked binaries cleanly via .old rename so all updated v1.1.0 artifacts always build in place.
+  Stages any running/locked binaries cleanly via .old rename so all updated v1.4.2 artifacts always build in place.
 #>
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -38,6 +38,14 @@ if (-not (Test-Path $csc)) {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $svc = Get-Service -Name "WinSecurePCService" -ErrorAction SilentlyContinue
 $restartSvcAfterBuild = $false
+$liveWidgetProcs = @(Get-Process -Name "WinSecurePC" -ErrorAction SilentlyContinue)
+$restartWidgetAfterBuild = ($liveWidgetProcs.Count -gt 0)
+
+if ($restartWidgetAfterBuild) {
+  Write-Host "[*] Stopping live WinSecurePC tray/widget temporarily to update binaries..." -ForegroundColor Yellow
+  $liveWidgetProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 500
+}
 
 if ($svc -and $svc.Status -eq 'Running' -and $isAdmin) {
   Write-Host "[*] Stopping WinSecurePCService temporarily to update binaries..." -ForegroundColor Yellow
@@ -58,6 +66,7 @@ Write-Host "[*] Compiling WinSecurePC.Core.dll..." -ForegroundColor Cyan
   /out:"$binDir\WinSecurePC.Core.dll" `
   /r:System.dll `
   /r:System.Core.dll `
+  /r:System.Security.dll `
   /r:System.Management.dll `
   /r:System.Web.Extensions.dll `
   $coreFiles
@@ -103,9 +112,21 @@ $testFiles = Get-ChildItem (Join-Path $root "src\Tests\*.cs") | ForEach-Object {
   $testFiles
 if ($LASTEXITCODE -ne 0) { throw "WinSecurePC.Tests.exe compilation failed" }
 
-if ($restartSvcAfterBuild) {
-  Write-Host "[*] Restarting WinSecurePCService..." -ForegroundColor Cyan
-  Start-Service -Name "WinSecurePCService"
+if ($svc -and $isAdmin) {
+  $svcNow = Get-Service -Name "WinSecurePCService" -ErrorAction SilentlyContinue
+  if ($svcNow -and $svcNow.Status -ne 'Running') {
+    Write-Host "[*] Starting WinSecurePCService..." -ForegroundColor Cyan
+    Start-Service -Name "WinSecurePCService"
+  }
+}
+
+$widgetNow = @(Get-Process -Name "WinSecurePC" -ErrorAction SilentlyContinue)
+if (($restartWidgetAfterBuild -or $svc) -and $widgetNow.Count -eq 0) {
+  Write-Host "[*] Relaunching WinSecurePC System Tray Shield Icon..." -ForegroundColor Cyan
+  Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine = "`"$binDir\WinSecurePC.exe`" --tray"
+    CurrentDirectory = $binDir
+  } | Out-Null
 }
 
 Write-Host "[+] Build succeeded -> $binDir\WinSecurePC.exe" -ForegroundColor Green

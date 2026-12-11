@@ -233,24 +233,31 @@ namespace WinSecurePC.Core
             return Lookup(ip);
         }
 
+        public static IPAddress UnwrapIpv4Mapped(IPAddress ip)
+        {
+            if (ip != null && ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                byte[] b = ip.GetAddressBytes();
+                if (b != null && b.Length == 16)
+                {
+                    bool v4Mapped = true;
+                    for (int i = 0; i < 10; i++)
+                    {
+                        if (b[i] != 0) { v4Mapped = false; break; }
+                    }
+                    if (v4Mapped && b[10] == 0xFF && b[11] == 0xFF)
+                    {
+                        return new IPAddress(new byte[] { b[12], b[13], b[14], b[15] });
+                    }
+                }
+            }
+            return ip;
+        }
+
         public GeoLookupResult Lookup(IPAddress ip)
         {
             if (ip == null) return BuildUnknown();
-
-            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
-            {
-                byte[] b = ip.GetAddressBytes();
-                // Unmap ::ffff:a.b.c.d IPv4-mapped IPv6 addresses
-                bool v4Mapped = true;
-                for (int i = 0; i < 10; i++)
-                {
-                    if (b[i] != 0) { v4Mapped = false; break; }
-                }
-                if (v4Mapped && b[10] == 0xFF && b[11] == 0xFF)
-                {
-                    ip = new IPAddress(new byte[] { b[12], b[13], b[14], b[15] });
-                }
-            }
+            ip = UnwrapIpv4Mapped(ip);
 
             if (ip.AddressFamily == AddressFamily.InterNetwork)
             {

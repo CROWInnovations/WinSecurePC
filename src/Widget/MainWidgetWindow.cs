@@ -6,12 +6,15 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -185,13 +188,16 @@ namespace WinSecurePC.Widget
         private Polyline _expAllowLine;
         private Polyline _expBlockLine;
 
-        // View tabs + Card Deck + Quick Block + Live Filter
+        // View tabs + Unified Deck + Tactical Sub-Toolbar (Quick Block + Live Filter + Analyze + Reset Columns + Pause)
         private Button[] _tabButtons;
         private Grid _cardDeckHost;
         private Border _cardDeckFrontBorder;
-        private Grid _otherPagesHost;
+        private Border _tacticalSubToolbar;
         private TextBox _quickBlockBox;
         private TextBox _searchBox;
+        private CheckBox _chkPauseTables;
+        private bool _pauseLiveTables;
+        private readonly Dictionary<DataGrid, List<double>> _initialColMinWidths = new Dictionary<DataGrid, List<double>>();
         private Grid[] _tabPanels;
 
         // Tab 0: Live Connections (in-place ObservableCollection prevents row/scroll/column jumping)
@@ -251,8 +257,61 @@ namespace WinSecurePC.Widget
         private static readonly string[] AllowDurations = new string[] { "15 Minutes", "Permanent" };
         private TextBlock _sysDiagSummary;
 
-        // Tab 5: Forensics (Movable, Expandable, Reboot-Persistent Card Workspace + Flow Graph)
+        // Tab 5: Traffic Analysis (Split Flow Map + Scrollable Dossier & Breakdown Dock)
         private ForensicsWorkspaceControl _forensicsWorkspace;
+
+        // Tab 9: Access Logging (Multi-Viewpoint Host Access, SSH/RDP & Privilege Topology)
+        private AccessFlowWorkspaceControl _accessWorkspace;
+        private bool _accessShowcaseLocked;
+        private DateTime _lastAccessAutoSyncUtc = DateTime.MinValue;
+
+        // Tab 10: Settings & High-Efficiency Software Logs Manager
+        private SettingsWorkspaceControl _settingsWorkspace;
+        private bool _settingsShowcaseLocked;
+
+        // Tab 6: SecurePC v6 Executive About Page & CNSA 2.0 Post-Quantum Vault Telemetry
+        private TextBlock _aboutPqcCalloutTierText;
+        private Border _aboutPqcVerifyBanner;
+        private TextBlock _aboutPqcVerifyBannerText;
+        private TextBlock _aboutStatPqcVal;
+        private TextBlock _aboutStatPqcSub;
+        private TextBlock _aboutStatLogsVal;
+        private TextBlock _aboutStatLogsSub;
+        private TextBlock _aboutStatInstallVal;
+        private TextBlock _aboutStatInstallSub;
+        private TextBlock _aboutStatUpdateVal;
+        private TextBlock _aboutStatUpdateSub;
+        private TextBlock _aboutStatOsVal;
+        private TextBlock _aboutStatOsSub;
+        private TextBlock _aboutStatVaultVal;
+        private TextBlock _aboutStatVaultSub;
+        private Border _aboutGhBadgeBorder;
+        private TextBlock _aboutGhBadgeText;
+        private TextBlock _aboutGhDetailText;
+        private Button _aboutGhCheckBtn;
+        private int _ghCheckInFlight;
+
+        // Tab 1 Blocked: Ack Watermark & Direction Drill-Down state
+        private bool _showAckedBlockedHistory = true;
+        private CheckBox _chkShowAckedHistory;
+        private Button _blockedDirCycleBtn;
+        private int _blockedDirIdx;
+        private static readonly string[] BlockedDirFilters = new string[] { "ALL", "OUT", "IN" };
+        private Button _ackAlertsBtn;
+        private Button _hdrAckAlertsBtn;
+
+        // Tab 7: Local Network (LAN & Virtual Switches)
+        private DataGrid _lanGrid;
+        private TextBlock _lanSummaryText;
+        private string _lastLanTabLabel = "Local Network (LAN)";
+
+        // Tab 8: Ignored UI Noise Suppression (100% WFP + Audit Logging Active)
+        private DataGrid _ignoredGrid;
+        private TextBlock _ignoredSummaryText;
+        private Button _ignoreScopeCycleBtn;
+        private int _ignoreScopeIdx;
+        private static readonly string[] IgnoreScopes = new string[] { "Auto", "Process+Target", "Domain", "IP:Port" };
+        private string _lastIgnoredTabLabel = "Ignored";
 
         // Footer bar
         private TextBlock _footerLeftText;
@@ -897,17 +956,27 @@ namespace WinSecurePC.Widget
 
             StackPanel headerActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
-            Button minBtn = WidgetTheme.MakeTacticalButton("—", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
-            minBtn.Margin = new Thickness(0, 0, 5, 0);
+            _hdrAckAlertsBtn = WidgetTheme.MakeTacticalButton("✓ Ack Alerts", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(9, 2, 9, 2));
+            _hdrAckAlertsBtn.MinHeight = 23;
+            _hdrAckAlertsBtn.Margin = new Thickness(0, 0, 7, 0);
+            _hdrAckAlertsBtn.ToolTip = "Acknowledge unread blocked alerts across the console";
+            _hdrAckAlertsBtn.Click += delegate { OnAckAlertsClicked(); };
+            headerActions.Children.Add(_hdrAckAlertsBtn);
+
+            Button minBtn = WidgetTheme.MakeTacticalButton("—", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
+            minBtn.MinHeight = 23;
+            minBtn.Margin = new Thickness(0, 0, 4, 0);
             minBtn.ToolTip = "Minimize to Always-on-Top movable banner";
             minBtn.Click += delegate { MinimizeToAlwaysOnTopBanner(); };
 
-            _expFullScreenBtn = WidgetTheme.MakeTacticalButton("□", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
-            _expFullScreenBtn.Margin = new Thickness(0, 0, 5, 0);
+            _expFullScreenBtn = WidgetTheme.MakeTacticalButton("□", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
+            _expFullScreenBtn.MinHeight = 23;
+            _expFullScreenBtn.Margin = new Thickness(0, 0, 4, 0);
             _expFullScreenBtn.ToolTip = "Full Screen";
             _expFullScreenBtn.Click += delegate { ToggleFullScreenMode(); };
 
-            Button closeBtn = WidgetTheme.MakeTacticalButton("X", WidgetTheme.BrushCrimson, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
+            Button closeBtn = WidgetTheme.MakeTacticalButton("X", WidgetTheme.BrushCrimson, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
+            closeBtn.MinHeight = 23;
             closeBtn.ToolTip = "Close window to System Tray";
             closeBtn.Click += delegate { HideToSystemTray(); };
 
@@ -922,37 +991,66 @@ namespace WinSecurePC.Widget
             root.Children.Add(headerBorder);
 
             // --- ROW 1: 6 PROPORTIONAL SECUREPC TELEMETRY CARDS ---
-            Grid cardsGrid = new Grid { Margin = new Thickness(12, 10, 12, 6) };
+            Grid cardsGrid = new Grid { Margin = new Thickness(12, 7, 12, 5) };
             for (int c = 0; c < 6; c++)
             {
                 cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             }
 
-            cardsGrid.Children.Add(MakeMetricCard(0, "ALLOWED ACTIVE", "0", "0 tracked", WidgetTheme.BrushEmerald, 17.0, out _cardAllowedVal, out _cardAllowedSub, new Thickness(0, 0, 6, 0)));
-            cardsGrid.Children.Add(MakeMetricCard(1, "OUTBOUND BLOCKS", "0", "Local blocks", WidgetTheme.BrushCrimson, 17.0, out _cardOutBlockVal, out _cardOutBlockSub, new Thickness(0, 0, 6, 0)));
-            cardsGrid.Children.Add(MakeMetricCard(2, "INBOUND BLOCKS", "0", "Perimeter drops", WidgetTheme.BrushAmber, 17.0, out _cardInBlockVal, out _cardInBlockSub, new Thickness(0, 0, 6, 0)));
-            cardsGrid.Children.Add(MakeMetricCard(3, "CN / RU / IR", "0·0·0", "CN/HK · RU/BY · IR", WidgetTheme.BrushTextPrimary, 15.0, out _cardPrimaryGeoVal, out _cardPrimaryGeoSub, new Thickness(0, 0, 6, 0)));
-            cardsGrid.Children.Add(MakeMetricCard(4, "ME / APAC / TLD", "0·0·0", "Non-FVEY + Domain", WidgetTheme.BrushCyan, 15.0, out _cardRegionalGeoVal, out _cardRegionalGeoSub, new Thickness(0, 0, 6, 0)));
+            Border cardAllowed = MakeMetricCard(0, "ALLOWED ACTIVE", "0", "0 tracked", WidgetTheme.BrushEmerald, 15.8, out _cardAllowedVal, out _cardAllowedSub, new Thickness(0, 0, 5, 0));
+            WireKpiCardDrillDown(cardAllowed, WidgetTheme.BrushEmerald, "Click to drill down into Live Connections (resets active filter)", delegate
+            {
+                DrillDownFromKpiCard(0, "ALL");
+            });
+            cardsGrid.Children.Add(cardAllowed);
+
+            Border cardOutBlocks = MakeMetricCard(1, "OUTBOUND BLOCKS", "0", "Local blocks", WidgetTheme.BrushCrimson, 15.8, out _cardOutBlockVal, out _cardOutBlockSub, new Thickness(0, 0, 5, 0));
+            WireKpiCardDrillDown(cardOutBlocks, WidgetTheme.BrushCrimson, "Click to drill down into Outbound Blocked Events (resets conflicting filters)", delegate
+            {
+                DrillDownFromKpiCard(1, "OUT");
+            });
+            cardsGrid.Children.Add(cardOutBlocks);
+
+            Border cardInBlocks = MakeMetricCard(2, "INBOUND BLOCKS", "0", "Perimeter drops", WidgetTheme.BrushAmber, 15.8, out _cardInBlockVal, out _cardInBlockSub, new Thickness(0, 0, 5, 0));
+            WireKpiCardDrillDown(cardInBlocks, WidgetTheme.BrushAmber, "Click to drill down into Inbound Blocked Events (resets conflicting filters)", delegate
+            {
+                DrillDownFromKpiCard(1, "IN");
+            });
+            cardsGrid.Children.Add(cardInBlocks);
+
+            Border cardPrimaryGeo = MakeMetricCard(3, "CN / RU / IR", "0·0·0", "CN/HK · RU/BY · IR", WidgetTheme.BrushTextPrimary, 14.5, out _cardPrimaryGeoVal, out _cardPrimaryGeoSub, new Thickness(0, 0, 5, 0));
+            WireKpiCardDrillDown(cardPrimaryGeo, WidgetTheme.BrushCyan, "Click to open Region & FVEY Policy controls", delegate
+            {
+                DrillDownFromKpiCard(3, "ALL");
+            });
+            cardsGrid.Children.Add(cardPrimaryGeo);
+
+            Border cardRegionalGeo = MakeMetricCard(4, "ME / APAC / TLD", "0·0·0", "Non-FVEY + Domain", WidgetTheme.BrushCyan, 14.5, out _cardRegionalGeoVal, out _cardRegionalGeoSub, new Thickness(0, 0, 5, 0));
+            WireKpiCardDrillDown(cardRegionalGeo, WidgetTheme.BrushCyan, "Click to open Region & FVEY Policy & Disallowed TLD controls", delegate
+            {
+                DrillDownFromKpiCard(3, "ALL");
+            });
+            cardsGrid.Children.Add(cardRegionalGeo);
 
             Border sparkCard = new Border
             {
                 Background = WidgetTheme.BrushCardBg,
                 BorderBrush = WidgetTheme.BrushBorder,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(10, 7, 10, 7),
-                MinHeight = 68
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(9, 5, 9, 5),
+                MinHeight = 56
             };
             Grid sparkLayout = new Grid();
             sparkLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             sparkLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            TextBlock sparkHdr = WidgetTheme.MakeSingleLineText("LIVE ACTIVITY (60S)", 10.5, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi);
+            TextBlock sparkHdr = WidgetTheme.MakeSingleLineText("LIVE ACTIVITY (60S)", 9.6, FontWeights.Bold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
             Grid.SetRow(sparkHdr, 0);
             sparkLayout.Children.Add(sparkHdr);
 
-            _expSparkCanvas = new Canvas { MinHeight = 32, ClipToBounds = true, Margin = new Thickness(0, 4, 0, 0) };
-            _expAllowLine = new Polyline { Stroke = WidgetTheme.BrushCyan, StrokeThickness = 1.8 };
-            _expBlockLine = new Polyline { Stroke = WidgetTheme.BrushCrimson, StrokeThickness = 2.0 };
+            _expSparkCanvas = new Canvas { MinHeight = 26, ClipToBounds = true, Margin = new Thickness(0, 3, 0, 0) };
+            _expAllowLine = new Polyline { Stroke = WidgetTheme.BrushCyan, StrokeThickness = 1.7 };
+            _expBlockLine = new Polyline { Stroke = WidgetTheme.BrushCrimson, StrokeThickness = 1.9 };
             _expSparkCanvas.Children.Add(_expAllowLine);
             _expSparkCanvas.Children.Add(_expBlockLine);
             _expSparkCanvas.SizeChanged += delegate { RedrawAllSparklines(); };
@@ -965,169 +1063,71 @@ namespace WinSecurePC.Widget
             Grid.SetRow(cardsGrid, 1);
             root.Children.Add(cardsGrid);
 
-            // --- ROW 2: CARD-DECK TABS (Live Connections / Blocked / Logging) + POLICY / SYSTEM / FORENSICS / ABOUT + QUICK BLOCK + FILTER ---
-            Grid navRow = new Grid { Margin = new Thickness(12, 4, 12, 0) };
+            // --- ROW 2: UNIFIED SINGLE-ROW FOLDER TAB STRIP (SecurePC v2.4.3 sleek obsidian deck parity) ---
+            Grid navRow = new Grid { Margin = new Thickness(12, 2, 12, 0) };
             Panel.SetZIndex(navRow, 20);
-            navRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            navRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            navRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(145) });
 
             ScrollViewer tabScroll = new ScrollViewer
             {
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Margin = new Thickness(0, 0, 6, 0)
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
 
             StackPanel tabStrip = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
             string[] tabTitles = new string[]
             {
-                "Live Connections",
-                "Blocked",
-                "Logging",
-                "Region & FVEY Policy",
-                "Allowlist & System",
-                "Forensics",
-                "About"
+                "Live Connections",     // 0
+                "Blocked",              // 1
+                "Logging & Scanner",    // 2
+                "Region & FVEY Policy", // 3
+                "Allowlist & System",   // 4
+                "Traffic Analysis",     // 5 (renamed from Forensics)
+                "About",                // 6
+                "Local Network (LAN)",  // 7
+                "Ignored",              // 8
+                "Access Logging",       // 9
+                "Settings"              // 10
             };
             _tabButtons = new Button[tabTitles.Length];
 
-            // First 3 pages ("Live Connections", "Blocked", "Logging") sit as connected folder tabs on top of the Card Deck
-            StackPanel deckTabGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
-            for (int i = 0; i <= 2; i++)
+            // Primary Telemetry & Rule Tables Group (mounted flush on unified deck frame)
+            int[] leftTabOrder = new int[] { 0, 7, 1, 4, 8, 2 };
+            for (int di = 0; di < leftTabOrder.Length; di++)
             {
-                int capturedIdx = i;
-                Button deckTb = WidgetTheme.MakeCardDeckTabButton(tabTitles[i], WidgetTheme.BrushTextSecondary, WidgetTheme.BrushHeaderBg, WidgetTheme.BrushBorder, new Thickness(10, 5, 10, 5));
+                int capturedIdx = leftTabOrder[di];
+                Button deckTb = WidgetTheme.MakeCardDeckTabButton(tabTitles[capturedIdx], WidgetTheme.BrushTextSecondary, WidgetTheme.BrushHeaderBg, WidgetTheme.BrushBorder, new Thickness(9, 4, 9, 4));
                 deckTb.Click += delegate { SelectTab(capturedIdx); };
-                _tabButtons[i] = deckTb;
-                deckTabGroup.Children.Add(deckTb);
+                _tabButtons[capturedIdx] = deckTb;
+                tabStrip.Children.Add(deckTb);
             }
-            tabStrip.Children.Add(deckTabGroup);
 
-            // Subtle divider between the 3-tab Card Deck and Policy / Allowlist / Forensics / About tabs
+            // Clean vertical separator between Telemetry Tables and Policy / Traffic Analysis / Access / Settings / About
             Border tabSep = new Border
             {
                 Width = 1,
-                Height = 18,
-                Background = WidgetTheme.BrushBorder,
-                Margin = new Thickness(8, 0, 10, 6),
+                Height = 16,
+                Background = WidgetTheme.BrushBorderBright,
+                Margin = new Thickness(5, 0, 7, 5),
                 VerticalAlignment = VerticalAlignment.Bottom
             };
             tabStrip.Children.Add(tabSep);
 
-            for (int i = 3; i < tabTitles.Length; i++)
+            int[] rightTabOrder = new int[] { 3, 5, 9, 10, 6 };
+            for (int pi = 0; pi < rightTabOrder.Length; pi++)
             {
-                int capturedIdx = i;
-                Button tb = WidgetTheme.MakeTacticalButton(tabTitles[i], WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardBg, WidgetTheme.BrushBorder, new Thickness(9, 4, 9, 4));
-                tb.Margin = new Thickness(0, 0, 5, 5);
-                tb.Click += delegate { SelectTab(capturedIdx); };
-                _tabButtons[i] = tb;
-                tabStrip.Children.Add(tb);
+                int capturedIdx = rightTabOrder[pi];
+                Button deckTb = WidgetTheme.MakeCardDeckTabButton(tabTitles[capturedIdx], WidgetTheme.BrushTextSecondary, WidgetTheme.BrushHeaderBg, WidgetTheme.BrushBorder, new Thickness(9, 4, 9, 4));
+                deckTb.Click += delegate { SelectTab(capturedIdx); };
+                _tabButtons[capturedIdx] = deckTb;
+                tabStrip.Children.Add(deckTb);
             }
             tabScroll.Content = tabStrip;
-            Grid.SetColumn(tabScroll, 0);
             navRow.Children.Add(tabScroll);
-
-            // Quick Block entry bar: single IP, IP range, CIDR notation, or Domain
-            Border quickBlockBorder = new Border
-            {
-                Background = WidgetTheme.BrushInputBg,
-                BorderBrush = WidgetTheme.BrushBorder,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(7, 2, 4, 2),
-                Margin = new Thickness(4, 0, 6, 5),
-                MinHeight = 28,
-                VerticalAlignment = VerticalAlignment.Bottom
-            };
-            Grid qbGrid = new Grid();
-            qbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            qbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(148) });
-            qbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            TextBlock qbLbl = WidgetTheme.MakeSingleLineText("Quick Block: ", 11.2, FontWeights.SemiBold, WidgetTheme.BrushCrimson, WidgetTheme.FontUi);
-            qbLbl.Cursor = Cursors.Hand;
-            qbLbl.ToolTip = "Click to open the Quick Block window (Single IP, CIDR, IP Range, or Domain)";
-            qbLbl.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-            {
-                e.Handled = true;
-                OpenQuickBlockWindow((_quickBlockBox.Text ?? "").Trim());
-            };
-            Grid.SetColumn(qbLbl, 0);
-            qbGrid.Children.Add(qbLbl);
-
-            _quickBlockBox = new TextBox
-            {
-                Background = Brushes.Transparent,
-                Foreground = WidgetTheme.BrushTextPrimary,
-                CaretBrush = WidgetTheme.BrushCrimson,
-                BorderThickness = new Thickness(0),
-                FontFamily = WidgetTheme.FontMono,
-                FontSize = 11.5,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                ToolTip = "Enter single IP (203.0.113.5), CIDR (203.0.113.0/24), IP range (203.0.113.1-203.0.113.99), or Domain (example.org)"
-            };
-            _quickBlockBox.KeyDown += delegate(object s, KeyEventArgs e)
-            {
-                if (e.Key == Key.Enter)
-                {
-                    e.Handled = true;
-                    OnQuickBlockClicked();
-                }
-            };
-            Grid.SetColumn(_quickBlockBox, 1);
-            qbGrid.Children.Add(_quickBlockBox);
-
-            Button qbBtn = WidgetTheme.MakeTacticalButton("Block", WidgetTheme.BrushCrimson, WidgetTheme.BrushCrimsonDim, WidgetTheme.BrushCrimson, new Thickness(9, 2, 9, 2));
-            qbBtn.MinHeight = 22;
-            qbBtn.Margin = new Thickness(4, 0, 0, 0);
-            qbBtn.Click += delegate { OnQuickBlockClicked(); };
-            Grid.SetColumn(qbBtn, 2);
-            qbGrid.Children.Add(qbBtn);
-
-            quickBlockBorder.Child = qbGrid;
-            Grid.SetColumn(quickBlockBorder, 1);
-            navRow.Children.Add(quickBlockBorder);
-
-            Border searchBorder = new Border
-            {
-                Background = WidgetTheme.BrushInputBg,
-                BorderBrush = WidgetTheme.BrushBorder,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(7, 3, 7, 3),
-                Margin = new Thickness(0, 0, 0, 5),
-                MinHeight = 28,
-                VerticalAlignment = VerticalAlignment.Bottom
-            };
-            Grid searchGrid = new Grid();
-            searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            TextBlock searchLbl = WidgetTheme.MakeSingleLineText("Filter: ", 11.2, FontWeights.SemiBold, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
-            Grid.SetColumn(searchLbl, 0);
-            searchGrid.Children.Add(searchLbl);
-
-            _searchBox = new TextBox
-            {
-                Background = Brushes.Transparent,
-                Foreground = WidgetTheme.BrushTextPrimary,
-                CaretBrush = WidgetTheme.BrushCyan,
-                BorderThickness = new Thickness(0),
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 12,
-                VerticalContentAlignment = VerticalAlignment.Center
-            };
-            _searchBox.TextChanged += delegate { ApplyGridsFromSnapshot(); };
-            Grid.SetColumn(_searchBox, 1);
-            searchGrid.Children.Add(_searchBox);
-            searchBorder.Child = searchGrid;
-            Grid.SetColumn(searchBorder, 2);
-            navRow.Children.Add(searchBorder);
 
             Grid.SetRow(navRow, 2);
             root.Children.Add(navRow);
 
-            // --- ROW 3: MAIN CONTENT PANELS (3-Card Stacked Deck for Live/Blocked/Logging + Policy/System/Forensics/About) ---
+            // --- ROW 3: UNIFIED OBSIDIAN DECK FRAME (Tactical Sub-Toolbar + Active Page Workspace) ---
             Grid contentHost = new Grid { Margin = new Thickness(12, 0, 12, 8) };
             _tabPanels = new Grid[]
             {
@@ -1137,53 +1137,41 @@ namespace WinSecurePC.Widget
                 BuildRegionPolicyPanel(),
                 BuildAllowlistSystemPanel(),
                 BuildForensicsPanel(),
-                BuildAboutPanel()
+                BuildAboutPanel(),
+                BuildLocalLanPanel(),
+                BuildIgnoredPanel(),
+                BuildAccessLoggingPanel(),
+                BuildSettingsPanel()
             };
 
-            // Stacked 3-layer Card Deck container for "Live Connections", "Blocked", and "Logging"
-            _cardDeckHost = new Grid();
-            Border deckBackCard3 = new Border
+            Grid deckMasterGrid = new Grid();
+            deckMasterGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            deckMasterGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            _tacticalSubToolbar = BuildTacticalSubToolbar();
+            Grid.SetRow(_tacticalSubToolbar, 0);
+            deckMasterGrid.Children.Add(_tacticalSubToolbar);
+
+            Grid pagesStage = new Grid();
+            for (int i = 0; i < _tabPanels.Length; i++)
             {
-                Background = WidgetTheme.BrushWindowBg,
-                BorderBrush = WidgetTheme.BrushBorder,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Margin = new Thickness(6, 6, 0, 0)
-            };
-            Border deckMidCard2 = new Border
-            {
-                Background = WidgetTheme.BrushHeaderBg,
-                BorderBrush = WidgetTheme.BrushBorderBright,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
-                Margin = new Thickness(3, 3, 3, 3)
-            };
-            Grid deckInnerHost = new Grid();
-            for (int i = 0; i <= 2; i++)
-            {
-                deckInnerHost.Children.Add(_tabPanels[i]);
+                pagesStage.Children.Add(_tabPanels[i]);
             }
+            Grid.SetRow(pagesStage, 1);
+            deckMasterGrid.Children.Add(pagesStage);
+
+            _cardDeckHost = new Grid();
             _cardDeckFrontBorder = new Border
             {
                 Background = WidgetTheme.BrushCardBg,
-                BorderBrush = WidgetTheme.BrushCyan,
+                BorderBrush = WidgetTheme.BrushEmerald,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(0, 8, 8, 8),
-                Margin = new Thickness(0, 0, 6, 6),
-                Padding = new Thickness(9, 9, 9, 8),
-                Child = deckInnerHost
+                CornerRadius = new CornerRadius(0, 7, 7, 7),
+                Padding = new Thickness(8, 7, 8, 7),
+                Child = deckMasterGrid
             };
-            _cardDeckHost.Children.Add(deckBackCard3);
-            _cardDeckHost.Children.Add(deckMidCard2);
             _cardDeckHost.Children.Add(_cardDeckFrontBorder);
             contentHost.Children.Add(_cardDeckHost);
-
-            _otherPagesHost = new Grid { Margin = new Thickness(0, 3, 0, 0), Visibility = Visibility.Collapsed };
-            for (int i = 3; i < _tabPanels.Length; i++)
-            {
-                _otherPagesHost.Children.Add(_tabPanels[i]);
-            }
-            contentHost.Children.Add(_otherPagesHost);
 
             Grid.SetRow(contentHost, 3);
             root.Children.Add(contentHost);
@@ -1380,9 +1368,303 @@ namespace WinSecurePC.Widget
             StabilizeGridColumnHighWaterWidths(_blockedGrid);
         }
 
-        private static void StabilizeGridColumnHighWaterWidths(DataGrid grid)
+        private Border BuildTacticalSubToolbar()
+        {
+            Border bar = new Border
+            {
+                Background = WidgetTheme.BrushHeaderBg,
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+
+            Grid g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            // Left: Quick Block input + Block button
+            Border quickBlockBorder = new Border
+            {
+                Background = WidgetTheme.BrushInputBg,
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(7, 1.5, 4, 1.5),
+                Margin = new Thickness(0, 0, 8, 0),
+                MinHeight = 25,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid qbGrid = new Grid();
+            qbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            qbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(175) });
+            qbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock qbLbl = WidgetTheme.MakeSingleLineText("Quick Block: ", 10.6, FontWeights.Bold, WidgetTheme.BrushCrimson, WidgetTheme.FontUi);
+            qbLbl.Cursor = Cursors.Hand;
+            qbLbl.ToolTip = "Click to open the Quick Block dialog (Single IP, CIDR, IP Range, or Domain)";
+            qbLbl.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                OpenQuickBlockWindow((_quickBlockBox.Text ?? "").Trim());
+            };
+            Grid.SetColumn(qbLbl, 0);
+            qbGrid.Children.Add(qbLbl);
+
+            _quickBlockBox = new TextBox
+            {
+                Background = Brushes.Transparent,
+                Foreground = WidgetTheme.BrushTextPrimary,
+                CaretBrush = WidgetTheme.BrushCrimson,
+                BorderThickness = new Thickness(0),
+                FontFamily = WidgetTheme.FontMono,
+                FontSize = 11.2,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = "Enter single IP (203.0.113.5), CIDR (203.0.113.0/24), IP range (203.0.113.1-203.0.113.99), or Domain (example.org)"
+            };
+            _quickBlockBox.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    OnQuickBlockClicked();
+                }
+            };
+            Grid.SetColumn(_quickBlockBox, 1);
+            qbGrid.Children.Add(_quickBlockBox);
+
+            Button qbBtn = WidgetTheme.MakeTacticalButton("Block", WidgetTheme.BrushCrimson, WidgetTheme.BrushCrimsonDim, WidgetTheme.BrushCrimson, new Thickness(9, 1.5, 9, 1.5));
+            qbBtn.MinHeight = 21;
+            qbBtn.Margin = new Thickness(4, 0, 0, 0);
+            qbBtn.Click += delegate { OnQuickBlockClicked(); };
+            Grid.SetColumn(qbBtn, 2);
+            qbGrid.Children.Add(qbBtn);
+            quickBlockBorder.Child = qbGrid;
+            Grid.SetColumn(quickBlockBorder, 0);
+            g.Children.Add(quickBlockBorder);
+
+            // Center: Live Filter box
+            Border searchBorder = new Border
+            {
+                Background = WidgetTheme.BrushInputBg,
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(0, 0, 8, 0),
+                MinHeight = 25,
+                MaxWidth = 420,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid searchGrid = new Grid();
+            searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            TextBlock searchLbl = WidgetTheme.MakeSingleLineText("Filter: ", 10.6, FontWeights.SemiBold, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
+            Grid.SetColumn(searchLbl, 0);
+            searchGrid.Children.Add(searchLbl);
+
+            _searchBox = new TextBox
+            {
+                Background = Brushes.Transparent,
+                Foreground = WidgetTheme.BrushTextPrimary,
+                CaretBrush = WidgetTheme.BrushCyan,
+                BorderThickness = new Thickness(0),
+                FontFamily = WidgetTheme.FontUi,
+                FontSize = 11.4,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = "Instant live substring filter across active table rows"
+            };
+            _searchBox.TextChanged += delegate { ApplyGridsFromSnapshot(true); };
+            Grid.SetColumn(_searchBox, 1);
+            searchGrid.Children.Add(_searchBox);
+            searchBorder.Child = searchGrid;
+            Grid.SetColumn(searchBorder, 1);
+            g.Children.Add(searchBorder);
+
+            // Right: Blue Team Quick Triage Actions (Analyze Selected · Reset Columns · Pause Table)
+            StackPanel rightBar = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            Button analyzeBtn = WidgetTheme.MakeTacticalButton("Analyze Selected", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(9, 2, 9, 2));
+            analyzeBtn.MinHeight = 23;
+            analyzeBtn.Margin = new Thickness(0, 0, 6, 0);
+            analyzeBtn.ToolTip = "Open full Traffic Analysis forensic breakdown of the process, service, registry keys & binary for the selected row (or right-click any row)";
+            analyzeBtn.Click += delegate { AnalyzeSelectedRowFromActiveTab(); };
+            rightBar.Children.Add(analyzeBtn);
+
+            Button resetColsBtn = WidgetTheme.MakeTacticalButton("Reset Columns", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
+            resetColsBtn.MinHeight = 23;
+            resetColsBtn.Margin = new Thickness(0, 0, 8, 0);
+            resetColsBtn.ToolTip = "Snap active table column widths cleanly back to auto-fit defaults";
+            resetColsBtn.Click += delegate { ResetActiveGridColumns(); };
+            rightBar.Children.Add(resetColsBtn);
+
+            _chkPauseTables = WidgetTheme.MakeColoredCheckBox(
+                "Pause Table",
+                WidgetTheme.BrushAmberBright,
+                WidgetTheme.BrushAmberDim,
+                WidgetTheme.BrushTextSecondary);
+            _chkPauseTables.VerticalAlignment = VerticalAlignment.Center;
+            _chkPauseTables.ToolTip = "Freeze live table row updates during Blue Team triage while keeping kernel WFP enforcement, logging & KPIs running live";
+            _chkPauseTables.Click += delegate
+            {
+                _pauseLiveTables = (_chkPauseTables.IsChecked == true);
+                if (!_pauseLiveTables)
+                {
+                    ApplyGridsFromSnapshot(true);
+                    SetFooterNotice("Resumed live table telemetry stream.");
+                }
+                else
+                {
+                    SetFooterNotice("Table rows paused for inspection — Kernel WFP enforcement & background audit logging remain 100% active.");
+                }
+            };
+            rightBar.Children.Add(_chkPauseTables);
+
+            Grid.SetColumn(rightBar, 2);
+            g.Children.Add(rightBar);
+            bar.Child = g;
+            return bar;
+        }
+
+        private void AnalyzeSelectedRowFromActiveTab()
+        {
+            if (_activeTabIndex == 0 && _liveGrid != null)
+            {
+                ConnectionRecord c = _liveGrid.SelectedItem as ConnectionRecord;
+                if (c == null && _liveGrid.Items.Count > 0) c = _liveGrid.Items[0] as ConnectionRecord;
+                if (c != null)
+                {
+                    InvestigateProcessAndOpenForensics(c.ProcessId, c.ProcessDisplay, c.ProcessPath);
+                    return;
+                }
+            }
+            else if (_activeTabIndex == 1 && _blockedGrid != null)
+            {
+                FirewallEventRecord b = _blockedGrid.SelectedItem as FirewallEventRecord;
+                if (b == null && _blockedGrid.Items.Count > 0) b = _blockedGrid.Items[0] as FirewallEventRecord;
+                if (b != null)
+                {
+                    InvestigateProcessAndOpenForensics(b.ProcessId, b.ProcessDisplay, b.ProcessPath);
+                    return;
+                }
+            }
+            else if (_activeTabIndex == 2 && _loggingGrid != null)
+            {
+                ConnectionRecord c = _loggingGrid.SelectedItem as ConnectionRecord;
+                if (c == null && _loggingGrid.Items.Count > 0) c = _loggingGrid.Items[0] as ConnectionRecord;
+                if (c != null)
+                {
+                    InvestigateProcessAndOpenForensics(c.ProcessId, c.ProcessDisplay, c.ProcessPath);
+                    return;
+                }
+            }
+            else if (_activeTabIndex == 7 && _lanGrid != null)
+            {
+                LanPeerRecord p = _lanGrid.SelectedItem as LanPeerRecord;
+                if (p == null && _lanGrid.Items.Count > 0) p = _lanGrid.Items[0] as LanPeerRecord;
+                if (p != null)
+                {
+                    InvestigateLanPeerProcess(p);
+                    return;
+                }
+            }
+            else if (_activeTabIndex == 9 && _accessWorkspace != null)
+            {
+                DataGrid ag = _accessWorkspace.PrimaryGrid;
+                if (ag != null)
+                {
+                    AccessIpSummaryRow ipr = ag.SelectedItem as AccessIpSummaryRow;
+                    if (ipr == null && ag.Items.Count > 0) ipr = ag.Items[0] as AccessIpSummaryRow;
+                    if (ipr != null)
+                    {
+                        _accessWorkspace.PivotToProcessForensics(ipr.CallerPid, ipr.CallerProcessName, ipr.CallerProcessPath, ipr.VectorsSummary);
+                        return;
+                    }
+                    AccessLedgerEventRow ler = ag.SelectedItem as AccessLedgerEventRow;
+                    if (ler == null && ag.Items.Count > 0) ler = ag.Items[0] as AccessLedgerEventRow;
+                    if (ler != null)
+                    {
+                        _accessWorkspace.PivotToProcessForensics(ler.CallerPid, ler.CallerProcessName, ler.CallerProcessPath, ler.VectorKind);
+                        return;
+                    }
+                }
+            }
+
+            SelectTab(5);
+            SetFooterNotice("Traffic Analysis opened — select an observed process or right-click any row / Access Logging card to analyze.");
+        }
+
+        private void InvestigateLanPeerProcess(LanPeerRecord p)
+        {
+            if (p == null) return;
+            int pid = 0;
+            string proc = (p.ProcessSummary ?? "").Trim();
+            if (!string.IsNullOrEmpty(proc) && proc != "—" && !proc.StartsWith("ARP", StringComparison.OrdinalIgnoreCase))
+            {
+                int comma = proc.IndexOf(',');
+                if (comma > 0) proc = proc.Substring(0, comma).Trim();
+                int lp = proc.LastIndexOf('(');
+                int rp = proc.LastIndexOf(')');
+                if (lp > 0 && rp > lp)
+                {
+                    string inner = proc.Substring(lp + 1, rp - lp - 1).Replace("PID", "").Trim();
+                    int.TryParse(inner, out pid);
+                    proc = proc.Substring(0, lp).Trim();
+                }
+            }
+            else
+            {
+                proc = "svchost.exe";
+            }
+            InvestigateProcessAndOpenForensics(pid, proc, "");
+        }
+
+        private void ResetActiveGridColumns()
+        {
+            DataGrid grid = GetActiveTabDataGrid();
+            if (grid == null)
+            {
+                SetFooterNotice("No table columns to reset on the current page.");
+                return;
+            }
+            List<double> baseMins;
+            bool hasBase = _initialColMinWidths.TryGetValue(grid, out baseMins);
+            for (int i = 0; i < grid.Columns.Count; i++)
+            {
+                DataGridColumn col = grid.Columns[i];
+                if (hasBase && i < baseMins.Count)
+                {
+                    col.MinWidth = baseMins[i];
+                }
+                if (!col.Width.IsStar)
+                {
+                    col.Width = 0;
+                    col.Width = DataGridLength.Auto;
+                }
+            }
+            grid.UpdateLayout();
+            SetFooterNotice("Reset column widths on active table view.");
+        }
+
+        private void StabilizeGridColumnHighWaterWidths(DataGrid grid)
         {
             if (grid == null) return;
+            if (!_initialColMinWidths.ContainsKey(grid))
+            {
+                List<double> mins = new List<double>(grid.Columns.Count);
+                for (int i = 0; i < grid.Columns.Count; i++)
+                {
+                    mins.Add(grid.Columns[i].MinWidth);
+                }
+                _initialColMinWidths[grid] = mins;
+            }
             for (int i = 0; i < grid.Columns.Count; i++)
             {
                 DataGridColumn col = grid.Columns[i];
@@ -1482,7 +1764,80 @@ namespace WinSecurePC.Widget
             if (_activeTabIndex == 3) return _countryGrid;
             if (_activeTabIndex == 4) return _allowGrid;
             if (_activeTabIndex == 5) return _forensicsWorkspace != null ? _forensicsWorkspace.PrimaryGrid : null;
+            if (_activeTabIndex == 7) return _lanGrid;
+            if (_activeTabIndex == 8) return _ignoredGrid;
+            if (_activeTabIndex == 9) return _accessWorkspace != null ? _accessWorkspace.PrimaryGrid : null;
             return null;
+        }
+
+        private static void WireKpiCardDrillDown(Border card, Brush hoverBrush, string tooltip, Action onClick)
+        {
+            if (card == null) return;
+            card.Cursor = Cursors.Hand;
+            card.ToolTip = tooltip;
+            card.MouseEnter += delegate
+            {
+                card.BorderBrush = hoverBrush ?? WidgetTheme.BrushCyan;
+                card.Background = WidgetTheme.BrushCardAltBg;
+            };
+            card.MouseLeave += delegate
+            {
+                card.BorderBrush = WidgetTheme.BrushBorder;
+                card.Background = WidgetTheme.BrushCardBg;
+            };
+            card.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (onClick != null) onClick();
+            };
+        }
+
+        public void DrillDownFromKpiCard(int targetTab, string blockedDirFilter)
+        {
+            // Clear stale search filter so drill-down never opens an unexpectedly empty tab
+            if (_searchBox != null && !string.IsNullOrEmpty(_searchBox.Text))
+            {
+                _searchBox.Text = "";
+            }
+
+            if (targetTab == 1)
+            {
+                // Ensure historical acked events are visible on KPI drill-down and set requested direction filter
+                _showAckedBlockedHistory = true;
+                if (_chkShowAckedHistory != null)
+                {
+                    _suppressCheckEvents = true;
+                    _chkShowAckedHistory.IsChecked = true;
+                    _suppressCheckEvents = false;
+                }
+                for (int i = 0; i < BlockedDirFilters.Length; i++)
+                {
+                    if (string.Equals(BlockedDirFilters[i], blockedDirFilter ?? "ALL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _blockedDirIdx = i;
+                        break;
+                    }
+                }
+                if (_blockedDirCycleBtn != null)
+                {
+                    RebuildSelectorLabel(_blockedDirCycleBtn, "Dir: " + BlockedDirFilters[_blockedDirIdx]);
+                }
+            }
+
+            SelectTab(targetTab);
+            if (targetTab == 0)
+            {
+                SetFooterNotice("KPI Drill-Down: showing active allowed connections (cleared conflicting filters).");
+            }
+            else if (targetTab == 1)
+            {
+                SetFooterNotice(string.Format("KPI Drill-Down: showing {0} blocked firewall events.",
+                    blockedDirFilter == "OUT" ? "Outbound (OUT)" : (blockedDirFilter == "IN" ? "Inbound (IN)" : "All")));
+            }
+            else if (targetTab == 3)
+            {
+                SetFooterNotice("KPI Drill-Down: showing Region, FVEY & Disallowed TLD policy matrix.");
+            }
         }
 
         private static Border MakeMetricCard(
@@ -1501,20 +1856,20 @@ namespace WinSecurePC.Widget
                 Background = WidgetTheme.BrushCardBg,
                 BorderBrush = WidgetTheme.BrushBorder,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(10, 7, 10, 7),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(9, 5, 9, 5),
                 Margin = margin,
-                MinHeight = 68
+                MinHeight = 56
             };
 
             StackPanel sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            sp.Children.Add(WidgetTheme.MakeSingleLineText(title, 10.2, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi));
+            sp.Children.Add(WidgetTheme.MakeSingleLineText(title, 9.6, FontWeights.Bold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono));
 
             valBlock = WidgetTheme.MakeSingleLineText(initVal, valFontSize, FontWeights.Bold, valBrush, WidgetTheme.FontMono);
-            valBlock.Margin = new Thickness(0, 2, 0, 2);
+            valBlock.Margin = new Thickness(0, 1, 0, 1);
             sp.Children.Add(valBlock);
 
-            subBlock = WidgetTheme.MakeSingleLineText(initSub, 10.2, FontWeights.Normal, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
+            subBlock = WidgetTheme.MakeSingleLineText(initSub, 9.9, FontWeights.Normal, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
             sp.Children.Add(subBlock);
 
             card.Child = sp;
@@ -1700,6 +2055,15 @@ namespace WinSecurePC.Widget
             Action<object, bool> onToggleFirewall,
             Action<object> onPauseBlock15m)
         {
+            return BuildFirewallActionColumn(statusBindingPath, onToggleFirewall, onPauseBlock15m, null);
+        }
+
+        public static DataGridTemplateColumn BuildFirewallActionColumn(
+            string statusBindingPath,
+            Action<object, bool> onToggleFirewall,
+            Action<object> onPauseBlock15m,
+            Action<object> onIgnoreNoise)
+        {
             FrameworkElementFactory rowStack = new FrameworkElementFactory(typeof(StackPanel));
             rowStack.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
             rowStack.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
@@ -1779,6 +2143,27 @@ namespace WinSecurePC.Widget
                 rowStack.AppendChild(pauseBtn);
             }
 
+            // 1-Click "Ignore" UI noise suppression button (mutes UI clutter & unread badges while keeping 100% WFP + disk logging active)
+            if (onIgnoreNoise != null)
+            {
+                FrameworkElementFactory igBtn = new FrameworkElementFactory(typeof(Button));
+                igBtn.SetValue(FrameworkElement.CursorProperty, Cursors.Hand);
+                igBtn.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+                igBtn.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 4, 0));
+                igBtn.SetValue(FrameworkElement.ToolTipProperty, "1-Click Ignore: mute UI clutter & unread counters for this target while keeping 100% of Kernel WFP enforcement & disk audit logs active");
+                igBtn.SetValue(Control.TemplateProperty, BuildInlineColoredButtonTemplate("Ignore", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushInputBg));
+                igBtn.AddHandler(Button.ClickEvent, new RoutedEventHandler(delegate(object sender, RoutedEventArgs e)
+                {
+                    e.Handled = true;
+                    Button b = sender as Button;
+                    if (b != null && b.DataContext != null)
+                    {
+                        onIgnoreNoise(b.DataContext);
+                    }
+                }));
+                rowStack.AppendChild(igBtn);
+            }
+
             DataTemplate cellTemplate = new DataTemplate();
             cellTemplate.VisualTree = rowStack;
 
@@ -1789,7 +2174,7 @@ namespace WinSecurePC.Widget
                 SortMemberPath = statusBindingPath,
                 CanUserSort = true,
                 Width = DataGridLength.Auto,
-                MinWidth = onPauseBlock15m != null ? 210 : 112
+                MinWidth = onPauseBlock15m != null ? (onIgnoreNoise != null ? 255 : 210) : (onIgnoreNoise != null ? 160 : 112)
             };
         }
 
@@ -2123,7 +2508,7 @@ namespace WinSecurePC.Widget
             _liveGrid.Columns.Add(WidgetTheme.MakeAutoCol("CC", "CountryCode", true, 44, 70));
             _liveGrid.Columns.Add(WidgetTheme.MakeAutoCol("Zone", "RegionBadge", true, 58, 110));
             _liveGrid.Columns.Add(BuildProfileColumn());
-            _liveGrid.Columns.Add(BuildFirewallActionColumn("Verdict", HandleConnectionFirewallToggle, null));
+            _liveGrid.Columns.Add(BuildFirewallActionColumn("Verdict", HandleConnectionFirewallToggle, null, HandleIgnoreRowClicked));
 
             _liveGrid.SelectionChanged += delegate
             {
@@ -2145,17 +2530,22 @@ namespace WinSecurePC.Widget
                 {
                     OpenCertificateInspector(sel);
                 }
+                else if (sel != null)
+                {
+                    InvestigateProcessAndOpenForensics(sel.ProcessId, sel.ProcessDisplay, sel.ProcessPath);
+                }
             };
+            AttachLiveGridContextMenu(_liveGrid);
 
             _liveGrid.ItemsSource = _liveRows;
             Grid.SetRow(_liveGrid, 0);
             panel.Children.Add(_liveGrid);
 
-            StackPanel actionRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 0) };
+            StackPanel actionRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
 
-            Button investigateBtn = WidgetTheme.MakeTacticalButton("Investigate", WidgetTheme.BrushAmber, WidgetTheme.BrushAmberDim, WidgetTheme.BrushAmber, new Thickness(12, 4, 12, 4));
-            investigateBtn.Margin = new Thickness(0, 0, 8, 0);
-            investigateBtn.ToolTip = "Run read-only forensic investigation on the selected process (PPID, PID, Service, Registry, Install Date/Time/Account & Execution History)";
+            Button investigateBtn = WidgetTheme.MakeTacticalButton("Analyze Process (Traffic Analysis)", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(10, 3, 10, 3));
+            investigateBtn.Margin = new Thickness(0, 0, 7, 0);
+            investigateBtn.ToolTip = "Run full read-only Traffic Analysis forensic breakdown on the selected process (PPID, PID, Service, Registry, Binary & Web/Endpoint Flow Graph)";
             investigateBtn.Click += delegate
             {
                 ConnectionRecord sel = _liveGrid.SelectedItem as ConnectionRecord;
@@ -2167,13 +2557,14 @@ namespace WinSecurePC.Widget
                 if (sel == null)
                 {
                     SelectTab(5);
-                    SetFooterNotice("Select a connection row or choose a process on the Forensics page to investigate.");
+                    SetFooterNotice("Select a connection row or choose a process on the Traffic Analysis page.");
                     return;
                 }
                 InvestigateProcessAndOpenForensics(sel.ProcessId, sel.ProcessDisplay, sel.ProcessPath);
             };
 
             Button copyBtn = WidgetTheme.MakeTacticalButton("Copy Flow & Cert", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
+            copyBtn.Margin = new Thickness(0, 0, 8, 0);
             copyBtn.Click += delegate
             {
                 ConnectionRecord sel = _liveGrid.SelectedItem as ConnectionRecord;
@@ -2185,8 +2576,22 @@ namespace WinSecurePC.Widget
                 }
             };
 
+            Button ignoreLiveBtn = WidgetTheme.MakeTacticalButton("Ignore Selected Noise", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
+            ignoreLiveBtn.ToolTip = "Mute selected repetitive process/domain/IP from Live/Blocked views while keeping 100% of Kernel WFP enforcement & disk audit logging active";
+            ignoreLiveBtn.Click += delegate
+            {
+                ConnectionRecord sel = _liveGrid.SelectedItem as ConnectionRecord;
+                if (sel == null)
+                {
+                    SetFooterNotice("Select a connection row first (or click inline Ignore on any row).");
+                    return;
+                }
+                HandleIgnoreRowClicked(sel);
+            };
+
             actionRow.Children.Add(investigateBtn);
             actionRow.Children.Add(copyBtn);
+            actionRow.Children.Add(ignoreLiveBtn);
             Grid.SetRow(actionRow, 1);
             panel.Children.Add(actionRow);
 
@@ -2213,13 +2618,41 @@ namespace WinSecurePC.Widget
             _blockedGrid.Columns.Add(WidgetTheme.MakeAutoCol("CC", "CountryCode", true, 44, 70));
             _blockedGrid.Columns.Add(BuildProfileColumn());
             _blockedGrid.Columns.Add(WidgetTheme.MakeAutoCol("Rule / Reason", "Reason", false, 140, 340));
-            _blockedGrid.Columns.Add(BuildFirewallActionColumn("Action", HandleConnectionFirewallToggle, HandlePauseBlocked15Minutes));
+            _blockedGrid.Columns.Add(BuildFirewallActionColumn("Action", HandleConnectionFirewallToggle, HandlePauseBlocked15Minutes, HandleIgnoreRowClicked));
+
+            _blockedGrid.MouseDoubleClick += delegate
+            {
+                FirewallEventRecord sel = _blockedGrid.SelectedItem as FirewallEventRecord;
+                if (sel != null)
+                {
+                    InvestigateProcessAndOpenForensics(sel.ProcessId, sel.ProcessDisplay, sel.ProcessPath);
+                }
+            };
+            AttachBlockedGridContextMenu(_blockedGrid);
 
             _blockedGrid.ItemsSource = _blockedRows;
             Grid.SetRow(_blockedGrid, 0);
             panel.Children.Add(_blockedGrid);
 
-            StackPanel actionRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 0) };
+            Grid actionRow = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel leftBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            Button analyzeBlkBtn = WidgetTheme.MakeTacticalButton("Analyze Process", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(10, 3, 10, 3));
+            analyzeBlkBtn.Margin = new Thickness(0, 0, 7, 0);
+            analyzeBlkBtn.ToolTip = "Open full Traffic Analysis forensic breakdown for the blocked process";
+            analyzeBlkBtn.Click += delegate
+            {
+                FirewallEventRecord sel = _blockedGrid.SelectedItem as FirewallEventRecord;
+                if (sel == null && _blockedGrid.Items.Count > 0) sel = _blockedGrid.Items[0] as FirewallEventRecord;
+                if (sel != null)
+                {
+                    InvestigateProcessAndOpenForensics(sel.ProcessId, sel.ProcessDisplay, sel.ProcessPath);
+                }
+            };
+            leftBtns.Children.Add(analyzeBlkBtn);
 
             Button allowProcPerm = WidgetTheme.MakeTacticalButton("Allow Process (Permanent)", WidgetTheme.BrushEmerald, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
             allowProcPerm.Margin = new Thickness(0, 0, 8, 0);
@@ -2230,15 +2663,523 @@ namespace WinSecurePC.Widget
             allowIpPerm.Click += delegate { AllowFromSelectedBlocked("Ip", 0); };
 
             Button allowDomPerm = WidgetTheme.MakeTacticalButton("Allow Domain (Permanent)", WidgetTheme.BrushCyan, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
+            allowDomPerm.Margin = new Thickness(0, 0, 8, 0);
             allowDomPerm.Click += delegate { AllowFromSelectedBlocked("Domain", 0); };
 
-            actionRow.Children.Add(allowProcPerm);
-            actionRow.Children.Add(allowIpPerm);
-            actionRow.Children.Add(allowDomPerm);
+            Button ignoreBlkBtn = WidgetTheme.MakeTacticalButton("Ignore Selected", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
+            ignoreBlkBtn.ToolTip = "Mute repetitive blocked telemetry from UI & unread badges while keeping 100% of Kernel WFP blocking & disk audit logging active";
+            ignoreBlkBtn.Click += delegate
+            {
+                FirewallEventRecord sel = _blockedGrid.SelectedItem as FirewallEventRecord;
+                if (sel == null)
+                {
+                    SetFooterNotice("Select a blocked event row first (or click inline Ignore on any row).");
+                    return;
+                }
+                HandleIgnoreRowClicked(sel);
+            };
+
+            leftBtns.Children.Add(allowProcPerm);
+            leftBtns.Children.Add(allowIpPerm);
+            leftBtns.Children.Add(allowDomPerm);
+            leftBtns.Children.Add(ignoreBlkBtn);
+            Grid.SetColumn(leftBtns, 0);
+            actionRow.Children.Add(leftBtns);
+
+            StackPanel rightControls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            _blockedDirCycleBtn = WidgetTheme.MakeTacticalButton("Dir: ALL", WidgetTheme.BrushCyan, WidgetTheme.BrushInputBg, WidgetTheme.BrushBorder, new Thickness(9, 4, 9, 4));
+            _blockedDirCycleBtn.Margin = new Thickness(6, 0, 8, 0);
+            _blockedDirCycleBtn.ToolTip = "Filter Blocked Events by Direction (ALL / OUT / IN)";
+            _blockedDirCycleBtn.Click += delegate
+            {
+                _blockedDirIdx = (_blockedDirIdx + 1) % BlockedDirFilters.Length;
+                RebuildSelectorLabel(_blockedDirCycleBtn, "Dir: " + BlockedDirFilters[_blockedDirIdx]);
+                ApplyGridsFromSnapshot();
+            };
+
+            _chkShowAckedHistory = WidgetTheme.MakeColoredCheckBox(
+                "Show Ack'd History",
+                WidgetTheme.BrushCyan,
+                WidgetTheme.BrushCyanDim,
+                WidgetTheme.BrushTextSecondary);
+            _chkShowAckedHistory.IsChecked = true;
+            _chkShowAckedHistory.VerticalAlignment = VerticalAlignment.Center;
+            _chkShowAckedHistory.Margin = new Thickness(0, 0, 10, 0);
+            _chkShowAckedHistory.Click += delegate
+            {
+                if (_suppressCheckEvents) return;
+                _showAckedBlockedHistory = (_chkShowAckedHistory.IsChecked == true);
+                ApplyGridsFromSnapshot();
+            };
+
+            _ackAlertsBtn = WidgetTheme.MakeTacticalButton("✓ Ack Alerts", WidgetTheme.BrushAmber, WidgetTheme.BrushAmberDim, WidgetTheme.BrushAmber, new Thickness(10, 4, 10, 4));
+            _ackAlertsBtn.ToolTip = "Acknowledge unread block alerts (records LastAckUtc watermark and clears alert flash without deleting audit logs)";
+            _ackAlertsBtn.Click += delegate { OnAckAlertsClicked(); };
+
+            rightControls.Children.Add(_blockedDirCycleBtn);
+            rightControls.Children.Add(_chkShowAckedHistory);
+            rightControls.Children.Add(_ackAlertsBtn);
+            Grid.SetColumn(rightControls, 1);
+            actionRow.Children.Add(rightControls);
+
             Grid.SetRow(actionRow, 1);
             panel.Children.Add(actionRow);
 
             return panel;
+        }
+
+        // --- TAB 7: LOCAL NETWORK (LAN & VIRTUAL SWITCHES) ---
+        private Grid BuildLocalLanPanel()
+        {
+            Grid panel = new Grid();
+            panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            panel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            Border hdrCard = new Border
+            {
+                Background = WidgetTheme.BrushHeaderBg,
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            _lanSummaryText = WidgetTheme.MakeSingleLineText(
+                "Local Network (LAN) & Virtual Switches — Merging live RFC1918 / RDP (TCP+UDP 3389) sessions & reachable ARP peers (Physical LAN vs CONTAINER / VM isolated)",
+                11.2, FontWeights.SemiBold, WidgetTheme.BrushEmerald, WidgetTheme.FontUi);
+            hdrCard.Child = _lanSummaryText;
+            Grid.SetRow(hdrCard, 0);
+            panel.Children.Add(hdrCard);
+
+            _lanGrid = new DataGrid();
+            RegisterSortableAutoGrid(_lanGrid);
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("Peer IP", "PeerIp", true, 122, 220));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("Scope", "ScopeBadge", true, 118, 175));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("State", "NeighborState", true, 115, 175));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("Dir", "Direction", true, 48, 80));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("Active Services / Discovery", "ActiveServices", false, 180, 360));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("Process", "ProcessSummary", false, 130, 280));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("Interface", "InterfaceName", false, 120, 240));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("Profile", "FirewallProfile", true, 72, 120));
+            _lanGrid.Columns.Add(WidgetTheme.MakeAutoCol("MAC Address", "MacAddress", true, 135, 190));
+            _lanGrid.MouseDoubleClick += delegate
+            {
+                LanPeerRecord p = _lanGrid.SelectedItem as LanPeerRecord;
+                if (p != null) InvestigateLanPeerProcess(p);
+            };
+            AttachLanGridContextMenu(_lanGrid);
+            Grid.SetRow(_lanGrid, 1);
+            panel.Children.Add(_lanGrid);
+
+            return panel;
+        }
+
+        private static void SelectRowUnderRightClick(DataGrid grid, MouseButtonEventArgs e)
+        {
+            if (grid == null || e == null) return;
+            DependencyObject dep = e.OriginalSource as DependencyObject;
+            while (dep != null && !(dep is DataGridRow))
+            {
+                dep = VisualTreeHelper.GetParent(dep);
+            }
+            DataGridRow row = dep as DataGridRow;
+            if (row != null && row.Item != null)
+            {
+                grid.SelectedItem = row.Item;
+            }
+        }
+
+        private void AttachLiveGridContextMenu(DataGrid grid)
+        {
+            if (grid == null) return;
+            grid.MouseRightButtonUp += delegate(object sender, MouseButtonEventArgs e)
+            {
+                SelectRowUnderRightClick(grid, e);
+                ConnectionRecord c = grid.SelectedItem as ConnectionRecord;
+                if (c == null) return;
+
+                ContextMenu cm = WidgetTheme.MakeBlueTeamContextMenu();
+                string procLbl = !string.IsNullOrEmpty(c.ProcessDisplay)
+                    ? (" [" + c.ProcessDisplay + (c.ProcessId > 0 ? (" PID " + c.ProcessId) : "") + "]")
+                    : "";
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem(
+                    "Analyze Process, Service, Registry & Binary (Traffic Analysis)" + procLbl,
+                    WidgetTheme.BrushEmerald,
+                    true,
+                    delegate { InvestigateProcessAndOpenForensics(c.ProcessId, c.ProcessDisplay, c.ProcessPath); }));
+
+                if (c.CanViewCert)
+                {
+                    cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem(
+                        "Inspect TLS X.509 Certificate (" + (c.DomainDisplay ?? c.RemoteIp) + ")",
+                        WidgetTheme.BrushCyan,
+                        true,
+                        delegate { OpenCertificateInspector(c); }));
+                }
+
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Remote IP (" + (c.RemoteIp ?? "—") + ")", WidgetTheme.BrushTextPrimary, !string.IsNullOrEmpty(c.RemoteIp), delegate
+                {
+                    Clipboard.SetText(c.RemoteIp ?? "");
+                    SetFooterNotice("Copied Remote IP -> " + c.RemoteIp);
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Full Flow & TLS Forensic Summary", WidgetTheme.BrushTextSecondary, true, delegate
+                {
+                    Clipboard.SetText(string.Format("{0} ({1}) | {2} | SRC {3} -> DST {4} | {5} [{6}] | Cert: {7}",
+                        c.ProcessDisplay, c.ProcessId, c.ProcessPath ?? "—", c.SourceEndpoint, c.DestinationEndpoint, c.Domain, c.CountryCode, c.TlsCertBadge));
+                    SetFooterNotice("Copied full connection forensic summary to clipboard.");
+                }));
+
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                if (c.ShowBlockButton)
+                {
+                    cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Block Endpoint Now (" + (c.RemoteIp ?? "IP") + ")", WidgetTheme.BrushCrimsonBright, true, delegate
+                    {
+                        HandleConnectionFirewallToggle(c, true);
+                    }));
+                }
+                else if (c.ShowAllowButton)
+                {
+                    cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Allow Endpoint Now (" + (c.RemoteIp ?? "IP") + ")", WidgetTheme.BrushEmerald, true, delegate
+                    {
+                        HandleConnectionFirewallToggle(c, false);
+                    }));
+                }
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Quick Block IP / CIDR / Domain...", WidgetTheme.BrushCrimson, !string.IsNullOrEmpty(c.RemoteIp), delegate
+                {
+                    OpenQuickBlockWindow(c.RemoteIp ?? "");
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Ignore Repetitive UI Noise (Keep WFP & Audit Logs)", WidgetTheme.BrushAmberBright, true, delegate
+                {
+                    HandleIgnoreRowClicked(c);
+                }));
+
+                cm.PlacementTarget = grid;
+                cm.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+                cm.IsOpen = true;
+                e.Handled = true;
+            };
+        }
+
+        private void AttachBlockedGridContextMenu(DataGrid grid)
+        {
+            if (grid == null) return;
+            grid.MouseRightButtonUp += delegate(object sender, MouseButtonEventArgs e)
+            {
+                SelectRowUnderRightClick(grid, e);
+                FirewallEventRecord b = grid.SelectedItem as FirewallEventRecord;
+                if (b == null) return;
+
+                ContextMenu cm = WidgetTheme.MakeBlueTeamContextMenu();
+                string procLbl = !string.IsNullOrEmpty(b.ProcessDisplay)
+                    ? (" [" + b.ProcessDisplay + (b.ProcessId > 0 ? (" PID " + b.ProcessId) : "") + "]")
+                    : "";
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem(
+                    "Analyze Process, Service, Registry & Binary (Traffic Analysis)" + procLbl,
+                    WidgetTheme.BrushEmerald,
+                    true,
+                    delegate { InvestigateProcessAndOpenForensics(b.ProcessId, b.ProcessDisplay, b.ProcessPath); }));
+
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Blocked Remote IP (" + (b.RemoteIp ?? "—") + ")", WidgetTheme.BrushCyan, !string.IsNullOrEmpty(b.RemoteIp), delegate
+                {
+                    Clipboard.SetText(b.RemoteIp ?? "");
+                    SetFooterNotice("Copied Blocked IP -> " + b.RemoteIp);
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Full Blocked Event Forensic Record", WidgetTheme.BrushTextSecondary, true, delegate
+                {
+                    Clipboard.SetText(string.Format("{0} | {1} | {2} (PID {3}) | SRC {4} -> DST {5} | Domain: {6} [{7}] | Reason: {8}",
+                        b.TimestampLocal, b.Direction, b.ProcessDisplay, b.ProcessId, b.SourceEndpoint, b.DestinationEndpoint, b.Domain, b.CountryCode, b.Reason));
+                    SetFooterNotice("Copied blocked event forensic record to clipboard.");
+                }));
+
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Pause Block for 15 Minutes", WidgetTheme.BrushAmberBright, true, delegate
+                {
+                    HandlePauseBlocked15Minutes(b);
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Allow Process (Permanent)", WidgetTheme.BrushEmerald, true, delegate
+                {
+                    AllowFromSelectedBlocked("Process", 0);
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Allow IP (Permanent)", WidgetTheme.BrushCyan, !string.IsNullOrEmpty(b.RemoteIp), delegate
+                {
+                    AllowFromSelectedBlocked("Ip", 0);
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Ignore Repetitive UI Noise (Keep WFP Blocking Active)", WidgetTheme.BrushTextSecondary, true, delegate
+                {
+                    HandleIgnoreRowClicked(b);
+                }));
+
+                cm.PlacementTarget = grid;
+                cm.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+                cm.IsOpen = true;
+                e.Handled = true;
+            };
+        }
+
+        private void AttachLoggingGridContextMenu(DataGrid grid)
+        {
+            if (grid == null) return;
+            grid.MouseRightButtonUp += delegate(object sender, MouseButtonEventArgs e)
+            {
+                SelectRowUnderRightClick(grid, e);
+                ConnectionRecord c = grid.SelectedItem as ConnectionRecord;
+                if (c == null) return;
+
+                ContextMenu cm = WidgetTheme.MakeBlueTeamContextMenu();
+                string procLbl = !string.IsNullOrEmpty(c.ProcessDisplay)
+                    ? (" [" + c.ProcessDisplay + (c.ProcessId > 0 ? (" PID " + c.ProcessId) : "") + "]")
+                    : "";
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem(
+                    "Analyze Process, Service, Registry & Binary (Traffic Analysis)" + procLbl,
+                    WidgetTheme.BrushEmerald,
+                    true,
+                    delegate { InvestigateProcessAndOpenForensics(c.ProcessId, c.ProcessDisplay, c.ProcessPath); }));
+
+                if (c.CanViewCert)
+                {
+                    cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Inspect TLS X.509 Certificate", WidgetTheme.BrushCyan, true, delegate
+                    {
+                        OpenCertificateInspector(c);
+                    }));
+                }
+
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Remote IP (" + (c.RemoteIp ?? "—") + ")", WidgetTheme.BrushTextPrimary, !string.IsNullOrEmpty(c.RemoteIp), delegate
+                {
+                    Clipboard.SetText(c.RemoteIp ?? "");
+                    SetFooterNotice("Copied Remote IP -> " + c.RemoteIp);
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Historical Audit Record", WidgetTheme.BrushTextSecondary, true, delegate
+                {
+                    Clipboard.SetText(string.Format("{0} | {1} | {2} | {3} (PID {4}) | {5} -> {6} | {7} [{8}] | {9}",
+                        c.DateTimeLocal, c.Direction, c.ServiceLabel, c.ProcessDisplay, c.ProcessId, c.SourceEndpoint, c.DestinationEndpoint, c.Domain, c.CountryCode, c.Verdict));
+                    SetFooterNotice("Copied historical log record to clipboard.");
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Quick Block Endpoint...", WidgetTheme.BrushCrimsonBright, !string.IsNullOrEmpty(c.RemoteIp), delegate
+                {
+                    OpenQuickBlockWindow(c.RemoteIp ?? "");
+                }));
+
+                cm.PlacementTarget = grid;
+                cm.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+                cm.IsOpen = true;
+                e.Handled = true;
+            };
+        }
+
+        private void AttachLanGridContextMenu(DataGrid grid)
+        {
+            if (grid == null) return;
+            grid.MouseRightButtonUp += delegate(object sender, MouseButtonEventArgs e)
+            {
+                SelectRowUnderRightClick(grid, e);
+                LanPeerRecord p = grid.SelectedItem as LanPeerRecord;
+                if (p == null) return;
+
+                ContextMenu cm = WidgetTheme.MakeBlueTeamContextMenu();
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem(
+                    "Analyze Process, Service, Registry & Binary (Traffic Analysis)",
+                    WidgetTheme.BrushEmerald,
+                    true,
+                    delegate { InvestigateLanPeerProcess(p); }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Peer IP & MAC (" + (p.PeerIp ?? "") + ")", WidgetTheme.BrushCyan, true, delegate
+                {
+                    Clipboard.SetText((p.PeerIp ?? "") + " | " + (p.MacAddress ?? ""));
+                    SetFooterNotice("Copied LAN Peer IP & MAC to clipboard.");
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Full LAN Peer Summary", WidgetTheme.BrushTextSecondary, true, delegate
+                {
+                    Clipboard.SetText(string.Format("{0} | {1} | {2} | Services: {3} | Process: {4} | NIC: {5} [{6}] | MAC: {7}",
+                        p.PeerIp, p.ScopeBadge, p.NeighborState, p.ActiveServices, p.ProcessSummary, p.InterfaceName, p.FirewallProfile, p.MacAddress));
+                    SetFooterNotice("Copied full LAN peer summary to clipboard.");
+                }));
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Quick Block Peer IP...", WidgetTheme.BrushCrimsonBright, !string.IsNullOrEmpty(p.PeerIp), delegate
+                {
+                    OpenQuickBlockWindow(p.PeerIp ?? "");
+                }));
+
+                cm.PlacementTarget = grid;
+                cm.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
+                cm.IsOpen = true;
+                e.Handled = true;
+            };
+        }
+
+        // --- TAB 8: IGNORED UI NOISE SUPPRESSION ---
+        private Grid BuildIgnoredPanel()
+        {
+            Grid panel = new Grid();
+            panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            panel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            Border hdrCard = new Border
+            {
+                Background = WidgetTheme.BrushHeaderBg,
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 6, 10, 6),
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            _ignoredSummaryText = WidgetTheme.MakeSingleLineText(
+                "Ignored UI Noise Rules — Mutes repetitive background telemetry & unread alert badges while keeping 100% of Kernel WFP enforcement & disk audit logging active",
+                11.2, FontWeights.SemiBold, WidgetTheme.BrushAmber, WidgetTheme.FontUi);
+            hdrCard.Child = _ignoredSummaryText;
+            Grid.SetRow(hdrCard, 0);
+            panel.Children.Add(hdrCard);
+
+            _ignoredGrid = new DataGrid();
+            RegisterSortableAutoGrid(_ignoredGrid);
+            _ignoredGrid.Columns.Add(WidgetTheme.MakeAutoCol("ID", "Id", true, 74, 110));
+            _ignoredGrid.Columns.Add(WidgetTheme.MakeAutoCol("Scope", "Scope", true, 120, 175));
+            _ignoredGrid.Columns.Add(WidgetTheme.MakeAutoCol("Process", "ProcessName", false, 120, 240));
+            _ignoredGrid.Columns.Add(WidgetTheme.MakeAutoCol("Muted Target (Domain / IP:Port)", "TargetValue", true, 185, 380));
+            _ignoredGrid.Columns.Add(WidgetTheme.MakeAutoCol("Muted Hits", "SuppressedCount", true, 86, 130));
+            _ignoredGrid.Columns.Add(WidgetTheme.MakeAutoCol("Created", "CreatedLocal", true, 136, 190));
+            _ignoredGrid.Columns.Add(WidgetTheme.MakeAutoCol("Enforcement Status", "Note", false, 180, 380));
+            Grid.SetRow(_ignoredGrid, 1);
+            panel.Children.Add(_ignoredGrid);
+
+            StackPanel bar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 0) };
+
+            _ignoreScopeCycleBtn = WidgetTheme.MakeTacticalButton("Default Ignore Scope: Auto", WidgetTheme.BrushCyan, WidgetTheme.BrushInputBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
+            _ignoreScopeCycleBtn.Margin = new Thickness(0, 0, 8, 0);
+            _ignoreScopeCycleBtn.ToolTip = "Cycle default scope used when clicking 1-Click Ignore (Auto automatically falls back to Domain for PID 0 / System socket teardowns)";
+            _ignoreScopeCycleBtn.Click += delegate
+            {
+                _ignoreScopeIdx = (_ignoreScopeIdx + 1) % IgnoreScopes.Length;
+                RebuildSelectorLabel(_ignoreScopeCycleBtn, "Default Ignore Scope: " + IgnoreScopes[_ignoreScopeIdx]);
+            };
+
+            Button restoreBtn = WidgetTheme.MakeTacticalButton("Unignore / Restore Selected", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(12, 4, 12, 4));
+            restoreBtn.Click += delegate
+            {
+                IgnoreRuleEntry sel = _ignoredGrid.SelectedItem as IgnoreRuleEntry;
+                if (sel == null)
+                {
+                    SetFooterNotice("Select an ignored rule row first to restore.");
+                    return;
+                }
+                SendMutatingCommandWithAdminPrompt(
+                    "Unignore UI mute rule: " + sel.TargetValue,
+                    new IpcRequest { Command = "REMOVE_IGNORE_RULE", Key = sel.Id },
+                    delegate(IpcResponse r)
+                    {
+                        if (r != null && r.Snapshot != null) _lastSnapshot = r.Snapshot;
+                        ApplySnapshotToUi();
+                        if (r != null && !string.IsNullOrEmpty(r.Message)) SetFooterNotice(r.Message);
+                    },
+                    null);
+            };
+
+            bar.Children.Add(_ignoreScopeCycleBtn);
+            bar.Children.Add(restoreBtn);
+            Grid.SetRow(bar, 2);
+            panel.Children.Add(bar);
+
+            return panel;
+        }
+
+        public void HandleIgnoreRowClicked(object rowItem)
+        {
+            int pid = 0;
+            string procDisp = "";
+            string remoteIp = "";
+            int remotePort = 0;
+            string domain = "";
+
+            ConnectionRecord conn = rowItem as ConnectionRecord;
+            if (conn != null)
+            {
+                pid = conn.ProcessId;
+                procDisp = conn.ProcessDisplay ?? "";
+                remoteIp = conn.RemoteIp ?? "";
+                remotePort = conn.RemotePort;
+                domain = conn.Domain ?? "";
+            }
+            else
+            {
+                FirewallEventRecord ev = rowItem as FirewallEventRecord;
+                if (ev != null)
+                {
+                    pid = ev.ProcessId;
+                    procDisp = ev.ProcessDisplay ?? "";
+                    remoteIp = ev.RemoteIp ?? "";
+                    remotePort = ev.RemotePort;
+                    domain = ev.Domain ?? "";
+                }
+            }
+
+            if (string.IsNullOrEmpty(remoteIp) && string.IsNullOrEmpty(domain))
+            {
+                SetFooterNotice("Selected row does not have a valid domain or IP endpoint to ignore.");
+                return;
+            }
+
+            string reqScope = IgnoreScopes[_ignoreScopeIdx];
+            if (string.Equals(reqScope, "Auto", StringComparison.OrdinalIgnoreCase)) reqScope = "";
+
+            string label = SecurityPolicyConfig.IsCleanTrackableDomain(domain) ? domain : remoteIp;
+            SendMutatingCommandWithAdminPrompt(
+                "Ignore repetitive UI noise (" + label + ")",
+                new IpcRequest
+                {
+                    Command = "ADD_IGNORE_RULE",
+                    Minutes = pid,
+                    Key = procDisp,
+                    Value = remoteIp,
+                    ServiceFilter = remotePort.ToString(),
+                    DomainFilter = domain,
+                    Extra = reqScope
+                },
+                delegate(IpcResponse r)
+                {
+                    if (r != null && r.Snapshot != null) _lastSnapshot = r.Snapshot;
+                    ApplySnapshotToUi();
+                    if (r != null && !string.IsNullOrEmpty(r.Message))
+                    {
+                        SetFooterNotice(r.Message);
+                    }
+                },
+                null);
+        }
+
+        private void OnAckAlertsClicked()
+        {
+            ClearMinimizedBlockFlashAlert();
+            SendBackendCommandAsync(new IpcRequest { Command = "ACK_ALERTS" }, delegate(IpcResponse r)
+            {
+                if (r != null && r.Snapshot != null)
+                {
+                    _lastSnapshot = r.Snapshot;
+                }
+                else if (_lastSnapshot != null && _lastSnapshot.Policy != null)
+                {
+                    _lastSnapshot.LastAckUtcIso = DateTime.UtcNow.ToString("o");
+                    _lastSnapshot.Policy.LastAckUtcIso = _lastSnapshot.LastAckUtcIso;
+                    _lastSnapshot.UnackedBlockedOutbound = 0;
+                    _lastSnapshot.UnackedBlockedInbound = 0;
+                }
+                // Switch view cleanly to post-Ack unread items (operator can re-check "Show Ack'd History" anytime)
+                _showAckedBlockedHistory = false;
+                if (_chkShowAckedHistory != null)
+                {
+                    _suppressCheckEvents = true;
+                    _chkShowAckedHistory.IsChecked = false;
+                    _suppressCheckEvents = false;
+                }
+                ApplySnapshotToUi();
+                SetFooterNotice(r != null && !string.IsNullOrEmpty(r.Message)
+                    ? (r.Message + " — Toggle \"Show Ack'd History\" anytime to inspect previous events.")
+                    : "Acknowledged unread alerts.");
+            });
         }
 
         // --- TAB 2: LOGGING PAGE WITH PINNED / COLLAPSIBLE BLUE TEAM DROP-DOWN ROW ---
@@ -2531,20 +3472,35 @@ namespace WinSecurePC.Widget
             _loggingGrid.Columns.Add(BuildProfileColumn());
             _loggingGrid.Columns.Add(WidgetTheme.MakeAutoCol("Reason / Org", "Reason", false, 120, 300));
             _loggingGrid.Columns.Add(BuildFirewallActionColumn("Verdict", HandleConnectionFirewallToggle, null));
+            _loggingGrid.MouseDoubleClick += delegate
+            {
+                ConnectionRecord sel = _loggingGrid.SelectedItem as ConnectionRecord;
+                if (sel != null) InvestigateProcessAndOpenForensics(sel.ProcessId, sel.ProcessDisplay, sel.ProcessPath);
+            };
+            AttachLoggingGridContextMenu(_loggingGrid);
 
             Grid.SetRow(_loggingGrid, 1);
             panel.Children.Add(_loggingGrid);
 
-            // Row 2: Logging Summary + Export CSV + Admin-Protected Clear Logs
-            Grid bottomRow = new Grid { Margin = new Thickness(0, 7, 0, 0) };
+            // Row 2: Logging Summary + Analyze Process + Export CSV + Admin-Protected Clear Logs
+            Grid bottomRow = new Grid { Margin = new Thickness(0, 6, 0, 0) };
             bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            _loggingSummaryText = WidgetTheme.MakeSingleLineText("Ready — click Scan Logs or choose a History window.", 11.4, FontWeights.Normal, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
+            _loggingSummaryText = WidgetTheme.MakeSingleLineText("Ready — click Scan Logs or choose a History window.", 11.2, FontWeights.Normal, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
             Grid.SetColumn(_loggingSummaryText, 0);
             bottomRow.Children.Add(_loggingSummaryText);
 
             StackPanel logBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            Button analyzeLogBtn = WidgetTheme.MakeTacticalButton("Analyze Process", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(10, 3, 10, 3));
+            analyzeLogBtn.Margin = new Thickness(0, 0, 6, 0);
+            analyzeLogBtn.Click += delegate
+            {
+                ConnectionRecord sel = _loggingGrid.SelectedItem as ConnectionRecord;
+                if (sel == null && _loggingGrid.Items.Count > 0) sel = _loggingGrid.Items[0] as ConnectionRecord;
+                if (sel != null) InvestigateProcessAndOpenForensics(sel.ProcessId, sel.ProcessDisplay, sel.ProcessPath);
+            };
+            logBtns.Children.Add(analyzeLogBtn);
             Button refreshLogsBtn = WidgetTheme.MakeTacticalButton("Refresh Logs", WidgetTheme.BrushCyan, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
             refreshLogsBtn.Margin = new Thickness(0, 0, 6, 0);
             refreshLogsBtn.Click += delegate { ExecuteLogScan(); };
@@ -2781,8 +3737,11 @@ namespace WinSecurePC.Widget
                 return;
             }
             string logsDir = System.IO.Path.Combine(_baseDir, "logs");
-            EventLogStore exporter = new EventLogStore(logsDir);
-            string saved = exporter.ExportSnapshotCsv(_currentLogResults, null, null);
+            string saved;
+            using (EventLogStore exporter = new EventLogStore(logsDir))
+            {
+                saved = exporter.ExportSnapshotCsv(_currentLogResults, null, null);
+            }
             SetFooterNotice("Exported filtered log CSV -> " + saved);
         }
 
@@ -3402,6 +4361,247 @@ namespace WinSecurePC.Widget
                 : null;
         }
 
+        // --- TAB 9: ACCESS LOGGING & MULTI-VIEWPOINT TOPOLOGY ---
+        private Grid BuildAccessLoggingPanel()
+        {
+            _accessWorkspace = new AccessFlowWorkspaceControl(
+                this,
+                _baseDir,
+                RequestAccessTopologyQuery,
+                SetFooterNotice,
+                InvestigateProcessAndOpenForensics);
+            return _accessWorkspace;
+        }
+
+        // --- TAB 10: SETTINGS & HIGH-EFFICIENCY SOFTWARE LOGS MANAGER ---
+        private Grid BuildSettingsPanel()
+        {
+            _settingsWorkspace = new SettingsWorkspaceControl(
+                _baseDir,
+                RequestLoadSoftwareLogStream,
+                RequestSaveSoftwareLogPolicy,
+                RequestRotateSoftwareLogsNow,
+                SetFooterNotice);
+            return _settingsWorkspace;
+        }
+
+        private void RequestLoadSoftwareLogStream(string streamName)
+        {
+            if (_settingsShowcaseLocked) return;
+            SendBackendCommandAsync(
+                new IpcRequest
+                {
+                    Command = "GET_SOFTWARE_LOGS",
+                    Key = string.IsNullOrEmpty(streamName) ? "winsecurepc-app.log" : streamName,
+                    Minutes = 300
+                },
+                delegate(IpcResponse r)
+                {
+                    if (_forceExit || _settingsShowcaseLocked) return;
+                    if (r != null && r.Ok && r.SoftwareLogsReport != null && _settingsWorkspace != null)
+                    {
+                        _settingsWorkspace.ApplyReport(r.SoftwareLogsReport);
+                    }
+                });
+        }
+
+        private void RequestSaveSoftwareLogPolicy(SoftwareLogPolicyConfig cfg, string selectedStream)
+        {
+            if (cfg == null) return;
+            _settingsShowcaseLocked = false;
+            SendMutatingCommandWithAdminPrompt(
+                string.Format("Save Software Log Policy ({0} MB max · {1}d retention · {2} archives)", cfg.MaxSizeMb, cfg.RetentionDays, cfg.MaxRotations),
+                new IpcRequest
+                {
+                    Command = "SAVE_LOG_POLICY",
+                    Key = cfg.MaxSizeMb.ToString(),
+                    Value = cfg.RetentionDays.ToString(),
+                    Extra = cfg.MaxRotations.ToString(),
+                    BoolFlag = cfg.CompressArchives,
+                    ServiceFilter = cfg.WriteJsonlMirror ? "1" : "0",
+                    DirFilter = cfg.SuppressLoopbackNoise ? "1" : "0",
+                    DomainFilter = selectedStream ?? "winsecurepc-app.log"
+                },
+                delegate(IpcResponse r)
+                {
+                    if (r != null && r.SoftwareLogsReport != null && _settingsWorkspace != null)
+                    {
+                        _settingsWorkspace.ApplyReport(r.SoftwareLogsReport);
+                    }
+                    if (r != null && !string.IsNullOrEmpty(r.Message))
+                    {
+                        SetFooterNotice(r.Message);
+                    }
+                },
+                null);
+        }
+
+        private void RequestRotateSoftwareLogsNow(string selectedStream)
+        {
+            _settingsShowcaseLocked = false;
+            SendMutatingCommandWithAdminPrompt(
+                "Rotate, GZip-compress & prune WinSecurePC software log archives now",
+                new IpcRequest
+                {
+                    Command = "ROTATE_LOGS_NOW",
+                    Key = selectedStream ?? "winsecurepc-app.log"
+                },
+                delegate(IpcResponse r)
+                {
+                    if (r != null && r.SoftwareLogsReport != null && _settingsWorkspace != null)
+                    {
+                        _settingsWorkspace.ApplyReport(r.SoftwareLogsReport);
+                    }
+                    if (r != null && !string.IsNullOrEmpty(r.Message))
+                    {
+                        SetFooterNotice(r.Message);
+                    }
+                },
+                null);
+        }
+
+        public void InjectSettingsShowcaseReport(SoftwareLogsOverviewReport rep)
+        {
+            _settingsShowcaseLocked = true;
+            if (_settingsWorkspace != null && rep != null)
+            {
+                UpdateLayout();
+                _settingsWorkspace.ApplyReport(rep);
+            }
+        }
+
+        private void RequestAccessTopologyQuery(string windowPreset, string startLocal, string endLocal, bool forceSync)
+        {
+            if (_accessShowcaseLocked && !forceSync) return;
+            _accessShowcaseLocked = false;
+            _lastAccessAutoSyncUtc = DateTime.UtcNow;
+
+            if (forceSync)
+            {
+                SetFooterNotice("Syncing Windows Security / TS-LSM / OpenSSH Event Logs & Live WTS/Socket sessions...");
+            }
+
+            SendBackendCommandAsync(
+                new IpcRequest
+                {
+                    Command = "GET_ACCESS_TOPOLOGY",
+                    Key = string.IsNullOrEmpty(windowPreset) ? "7d" : windowPreset,
+                    StartIso = startLocal ?? "",
+                    EndIso = endLocal ?? "",
+                    BoolFlag = forceSync
+                },
+                delegate(IpcResponse r)
+                {
+                    if (_forceExit || (_accessShowcaseLocked && !forceSync)) return;
+                    if (r != null && r.Ok && r.AccessReport != null)
+                    {
+                        if (_accessWorkspace != null)
+                        {
+                            _accessWorkspace.ApplyReport(r.AccessReport);
+                        }
+                        if (forceSync && !string.IsNullOrEmpty(r.AccessReport.StatusNote))
+                        {
+                            SetFooterNotice("Access Logging: " + r.AccessReport.StatusNote);
+                        }
+                    }
+                    else if (forceSync)
+                    {
+                        SetFooterNotice(r != null && !string.IsNullOrEmpty(r.Message) ? r.Message : "Access topology sync unavailable.");
+                    }
+                });
+        }
+
+        public void InjectAccessTopologyShowcaseReport(AccessTopologyReport rep)
+        {
+            _accessShowcaseLocked = true;
+            if (_accessWorkspace != null && rep != null)
+            {
+                UpdateLayout();
+                _accessWorkspace.SwitchViewpoint(AccessFlowWorkspaceControl.ViewTieredFlow);
+                _accessWorkspace.ApplyReport(rep);
+            }
+        }
+
+        public void SwitchAccessViewpointShowcase(string viewpoint)
+        {
+            if (_accessWorkspace != null)
+            {
+                _accessWorkspace.SwitchViewpoint(viewpoint);
+                UpdateLayout();
+            }
+        }
+
+        public string AccessActiveViewpoint
+        {
+            get { return _accessWorkspace != null ? _accessWorkspace.ActiveViewpoint : ""; }
+        }
+
+        public void ResetAccessMapShowcase()
+        {
+            if (_accessWorkspace != null)
+            {
+                _accessWorkspace.ResetMapToDefault();
+                UpdateLayout();
+            }
+        }
+
+        public void SwitchForensicsViewpointShowcase(string viewpoint)
+        {
+            if (_forensicsWorkspace != null)
+            {
+                _forensicsWorkspace.SwitchViewpoint(viewpoint);
+                UpdateLayout();
+            }
+        }
+
+        public string ForensicsActiveViewpoint
+        {
+            get { return _forensicsWorkspace != null ? _forensicsWorkspace.ActiveViewpoint : ""; }
+        }
+
+        public void ResetForensicsMapShowcase()
+        {
+            if (_forensicsWorkspace != null)
+            {
+                _forensicsWorkspace.ResetMapToDefault();
+                UpdateLayout();
+            }
+        }
+
+        public LiveMapPopoutWindow OpenAccessPopoutShowcase()
+        {
+            if (_accessWorkspace != null)
+            {
+                return _accessWorkspace.OpenPopoutMapWindow();
+            }
+            return null;
+        }
+
+        public bool VerifyAccessPopoutInteractiveUnlock()
+        {
+            if (_accessWorkspace == null || _accessWorkspace.PopoutInteractiveNodeCount <= 0)
+                return false;
+            if (!_accessWorkspace.SimulatePopoutDragFirstNodeForVerification(18.0, 12.0))
+                return false;
+            return _accessWorkspace.SimulatePopoutDragFirstNodeForVerification(-18.0, -12.0);
+        }
+
+        public LiveMapPopoutWindow OpenForensicsPopoutShowcase()
+        {
+            if (_forensicsWorkspace != null)
+            {
+                return _forensicsWorkspace.OpenPopoutMapWindow();
+            }
+            return null;
+        }
+
+        public bool VerifyForensicsPopoutInteractiveUnlock()
+        {
+            if (_forensicsWorkspace == null || _forensicsWorkspace.PopoutInteractiveNodeCount <= 0)
+                return false;
+            return _forensicsWorkspace.SimulatePopoutDragFirstNodeForVerification(20.0, 14.0);
+        }
+
         private void RefreshForensicTargetCombo()
         {
             if (_forensicsWorkspace != null && _lastSnapshot != null)
@@ -3433,7 +4633,7 @@ namespace WinSecurePC.Widget
             }
         }
 
-        // --- TAB 6: ABOUT PAGE (Modeled after CROWInnovations/WinSentinel style & concise architecture overview) ---
+        // --- TAB 6: ABOUT PAGE (SecurePC v6 Executive Design + CNSA 2.0 Post-Quantum Cryptography Blurb & Live Telemetry) ---
         private Grid BuildAboutPanel()
         {
             Grid host = new Grid();
@@ -3443,22 +4643,24 @@ namespace WinSecurePC.Widget
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             };
 
-            StackPanel root = new StackPanel { Margin = new Thickness(2, 2, 4, 4) };
+            StackPanel root = new StackPanel { Margin = new Thickness(4, 2, 6, 6) };
 
-            // 1. Hero Product Card (WinSentinel-style Cyber Shield Banner + Focused Enterprise Overview)
+            // =====================================================================
+            // 1. HERO CARD (Banner Left + Brand, Overview, Stoic PQC Blurb & Actions Right)
+            // =====================================================================
             Border heroCard = new Border
             {
-                Background = WidgetTheme.BrushCardBg,
+                Background = new SolidColorBrush(Color.FromArgb(215, 11, 18, 30)),
                 BorderBrush = WidgetTheme.BrushBorderBright,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(18, 15, 20, 15),
+                Padding = new Thickness(16, 11, 18, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
 
             Grid heroGrid = new Grid();
-            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.85, GridUnitType.Star), MaxWidth = 460 });
-            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.65, GridUnitType.Star) });
+            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.42, GridUnitType.Star), MaxWidth = 365 });
+            heroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.95, GridUnitType.Star) });
 
             string bannerImgPath = System.IO.Path.Combine(_baseDir, "assets", "winsecurepc_banner.png");
             if (!File.Exists(bannerImgPath))
@@ -3482,13 +4684,13 @@ namespace WinSecurePC.Widget
                 {
                     Background = WidgetTheme.BrushWindowBg,
                     BorderBrush = WidgetTheme.BrushBorderBright,
-                    BorderThickness = new Thickness(1.2),
+                    BorderThickness = new Thickness(1.1),
                     CornerRadius = new CornerRadius(8),
                     Padding = new Thickness(4),
                     Margin = new Thickness(0, 0, 18, 0),
                     VerticalAlignment = VerticalAlignment.Center,
                     Cursor = Cursors.Hand,
-                    ToolTip = "WinSecurePC — Enterprise-Grade Kernel WFP Firewall & Process Forensics (https://github.com/CROWInnovations/WinSecurePC)",
+                    ToolTip = "WinSecurePC — Enterprise Kernel WFP Firewall, Forensics & Post-Quantum Security (https://github.com/CROWInnovations/WinSecurePC)",
                     Child = heroImg
                 };
                 artFrame.MouseLeftButtonUp += delegate { OpenExternalUrl("https://github.com/CROWInnovations/WinSecurePC"); };
@@ -3498,143 +4700,467 @@ namespace WinSecurePC.Widget
 
             StackPanel heroText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
 
+            // Top capability pills (matching SecurePC console-about.png)
             WrapPanel badgeRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 7) };
-            badgeRow.Children.Add(MakeAboutPillBadge("WINDOWS 10 | 11 | SERVER", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim));
-            badgeRow.Children.Add(MakeAboutPillBadge("NATIVE x64 WPF + KERNEL WFP", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
+            badgeRow.Children.Add(MakeAboutPillBadge("WINDOWS 11 | 10 | SERVER (x64)", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim));
+            badgeRow.Children.Add(MakeAboutPillBadge("NATIVE WPF + KERNEL WFP", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
+            badgeRow.Children.Add(MakeAboutPillBadge("POST-QUANTUM CRYPTO", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
             badgeRow.Children.Add(MakeAboutPillBadge("100% LOCAL OFFLINE", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
-            badgeRow.Children.Add(MakeAboutPillBadge("STATUS: PRODUCTION READY", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim));
             heroText.Children.Add(badgeRow);
 
-            StackPanel titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 3) };
+            // Brand Title + Version Pill + Attribution
+            StackPanel titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 4) };
             UIElement miniShield = TrayShieldIconRenderer.CreateVectorShieldGraphic(22, WidgetTheme.BrushEmerald);
             FrameworkElement miniShieldFe = miniShield as FrameworkElement;
             if (miniShieldFe != null) miniShieldFe.Margin = new Thickness(0, 0, 8, 0);
             titleLine.Children.Add(miniShield);
-            titleLine.Children.Add(WidgetTheme.MakeSingleLineText("Win", 20.0, FontWeights.Bold, WidgetTheme.BrushTextPrimary, WidgetTheme.FontUi));
-            titleLine.Children.Add(WidgetTheme.MakeSingleLineText("SecurePC", 20.0, FontWeights.Bold, WidgetTheme.BrushEmerald, WidgetTheme.FontUi));
-            TextBlock verTag = WidgetTheme.MakeSingleLineText("  v" + AppConstants.Version, 12.0, FontWeights.Bold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
-            verTag.VerticalAlignment = VerticalAlignment.Bottom;
-            verTag.Margin = new Thickness(0, 0, 0, 2);
-            titleLine.Children.Add(verTag);
+            titleLine.Children.Add(WidgetTheme.MakeSingleLineText("Win", 20.5, FontWeights.Bold, WidgetTheme.BrushTextPrimary, WidgetTheme.FontUi));
+            titleLine.Children.Add(WidgetTheme.MakeSingleLineText("SecurePC", 20.5, FontWeights.Bold, WidgetTheme.BrushEmerald, WidgetTheme.FontUi));
+
+            Border verPill = new Border
+            {
+                Background = WidgetTheme.BrushEmeraldDim,
+                BorderBrush = WidgetTheme.BrushEmerald,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 1.5, 8, 1.5),
+                Margin = new Thickness(10, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = WidgetTheme.MakeSingleLineText("v" + AppConstants.Version, 10.6, FontWeights.Bold, WidgetTheme.BrushEmerald, WidgetTheme.FontMono)
+            };
+            titleLine.Children.Add(verPill);
+
+            TextBlock byCrow = WidgetTheme.MakeSingleLineText("by CROW Innovations", 11.4, FontWeights.Normal, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
+            byCrow.VerticalAlignment = VerticalAlignment.Center;
+            titleLine.Children.Add(byCrow);
             heroText.Children.Add(titleLine);
 
             heroText.Children.Add(new TextBlock
             {
-                Text = "Enterprise-Grade Windows Kernel WFP Firewall, Live Socket Telemetry & Endpoint Process Forensics Suite",
+                Text = "Enterprise-Grade Windows Kernel WFP Firewall, Live Socket Telemetry & Post-Quantum Forensics Suite",
                 FontFamily = WidgetTheme.FontUi,
-                FontSize = 13.0,
+                FontSize = 12.6,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = WidgetTheme.BrushEmerald,
+                Foreground = WidgetTheme.BrushCyan,
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 8)
+                Margin = new Thickness(0, 0, 0, 6)
             });
 
             heroText.Children.Add(new TextBlock
             {
-                Text = "WinSecurePC is a standalone, zero-cloud-dependency kernel firewall, real-time socket telemetry monitor, and endpoint process forensics suite for Windows 11, 10, and Windows Server (2019/2022/2025). It enforces FVEY-aware regional and TLD perimeter blocking via Windows Filtering Platform while giving defenders read-only visibility into active sockets, TLS X.509 certificates, historical flow logs, and process execution graphs.",
+                Text = "Standalone, zero-cloud-dependency kernel firewall, real-time socket telemetry monitor, and endpoint process & access forensics suite for Windows 11, 10, and Windows Server. Enforces FVEY-aware regional and TLD perimeter blocking via Windows Filtering Platform while giving defenders full visibility into sockets, X.509 certificates, host access vectors, and process execution lineage.",
                 FontFamily = WidgetTheme.FontUi,
-                FontSize = 12.3,
-                Foreground = WidgetTheme.BrushTextPrimary,
+                FontSize = 11.9,
+                Foreground = WidgetTheme.BrushTextSecondary,
                 TextWrapping = TextWrapping.Wrap,
-                LineHeight = 18.5,
-                Margin = new Thickness(0, 0, 0, 12)
+                LineHeight = 17.4,
+                Margin = new Thickness(0, 0, 0, 9)
             });
 
+            // Stoic PQC Callout Box (Direct SecurePC v6 Parity)
+            Border pqcCallout = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(20, 16, 185, 129)),
+                BorderBrush = WidgetTheme.BrushEmerald,
+                BorderThickness = new Thickness(2.6, 0, 0, 0),
+                CornerRadius = new CornerRadius(0, 5, 5, 0),
+                Padding = new Thickness(11, 6, 11, 7),
+                Margin = new Thickness(0, 0, 0, 9)
+            };
+
+            StackPanel pqcStack = new StackPanel();
+            Grid pqcHdr = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            pqcHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            pqcHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock pqcTitle = WidgetTheme.MakeSingleLineText(
+                "POST-QUANTUM CRYPTOGRAPHY — BUILT FOR WHAT COMES NEXT",
+                10.2,
+                FontWeights.Bold,
+                WidgetTheme.BrushEmerald,
+                WidgetTheme.FontMono);
+            Grid.SetColumn(pqcTitle, 0);
+            pqcHdr.Children.Add(pqcTitle);
+
+            _aboutPqcCalloutTierText = WidgetTheme.MakeSingleLineText(
+                "CNSA-2.0-FULL-DUAL · FIPS 203/204/205",
+                9.8,
+                FontWeights.Bold,
+                WidgetTheme.BrushCyan,
+                WidgetTheme.FontMono);
+            _aboutPqcCalloutTierText.Margin = new Thickness(10, 0, 0, 0);
+            Grid.SetColumn(_aboutPqcCalloutTierText, 1);
+            pqcHdr.Children.Add(_aboutPqcCalloutTierText);
+            pqcStack.Children.Add(pqcHdr);
+
+            TextBlock pqcBlurb = new TextBlock
+            {
+                FontFamily = WidgetTheme.FontUi,
+                FontSize = 11.7,
+                Foreground = WidgetTheme.BrushTextPrimary,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 17.2
+            };
+            pqcBlurb.Inlines.Add(new Run("Standard encryption was built for yesterday's computers. Adversaries already capture encrypted data today, waiting for quantum machines strong enough to crack it open. WinSecurePC stands ahead of that curve—sealing your security policies, keys, and audit checkpoints with next-generation "));
+            pqcBlurb.Inlines.Add(new Run("Post-Quantum Cryptography") { FontWeight = FontWeights.Bold, Foreground = Brushes.White });
+            pqcBlurb.Inlines.Add(new Run(" ("));
+            pqcBlurb.Inlines.Add(new Run("ML-KEM-1024, ML-DSA-87, and SLH-DSA-256f") { FontFamily = WidgetTheme.FontMono, FontSize = 11.1, Foreground = WidgetTheme.BrushEmerald });
+            pqcBlurb.Inlines.Add(new Run("). It is the future of encryption, and WinSecurePC puts your Windows system on the leading edge so your records remain tamper-proof today and unbreakable tomorrow."));
+            pqcStack.Children.Add(pqcBlurb);
+            pqcCallout.Child = pqcStack;
+            heroText.Children.Add(pqcCallout);
+
+            // Action Buttons Row
             WrapPanel linkRow = new WrapPanel { Orientation = Orientation.Horizontal };
-            Button repoBtn = WidgetTheme.MakeTacticalButton("WinSecurePC GitHub ↗", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(12, 5, 12, 5));
-            repoBtn.Margin = new Thickness(0, 0, 8, 4);
+            Button repoBtn = WidgetTheme.MakeTacticalButton("WinSecurePC GitHub ↗", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(11, 4, 11, 4));
+            repoBtn.Margin = new Thickness(0, 0, 7, 4);
             repoBtn.Click += delegate { OpenExternalUrl("https://github.com/CROWInnovations/WinSecurePC"); };
-
-            Button orgBtn = WidgetTheme.MakeTacticalButton("CROW Innovations ↗", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(12, 5, 12, 5));
-            orgBtn.Margin = new Thickness(0, 0, 8, 4);
-            orgBtn.Click += delegate { OpenExternalUrl("https://github.com/CROWInnovations"); };
-
             linkRow.Children.Add(repoBtn);
+
+            Button orgBtn = WidgetTheme.MakeTacticalButton("CROW Innovations ↗", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(11, 4, 11, 4));
+            orgBtn.Margin = new Thickness(0, 0, 7, 4);
+            orgBtn.Click += delegate { OpenExternalUrl("https://github.com/CROWInnovations"); };
             linkRow.Children.Add(orgBtn);
+
+            Button verifyPqcBtn = WidgetTheme.MakeTacticalButton("✓ Verify PQC Vault & Chain", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(11, 4, 11, 4));
+            verifyPqcBtn.Margin = new Thickness(0, 0, 7, 4);
+            verifyPqcBtn.ToolTip = "Run live ML-KEM-1024 DEK decapsulation, SHA-512 hash-chain linkage & ML-DSA-87 / SLH-DSA-256f signature audit";
+            verifyPqcBtn.Click += delegate { RunLivePqcVaultVerification(); };
+            linkRow.Children.Add(verifyPqcBtn);
+
+            Button openVaultDirBtn = WidgetTheme.MakeTacticalButton("Open Logs & Vault Folder", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(11, 4, 11, 4));
+            openVaultDirBtn.Margin = new Thickness(0, 0, 0, 4);
+            openVaultDirBtn.ToolTip = "Open local WinSecurePC logs & PQC checkpoint directory in File Explorer";
+            openVaultDirBtn.Click += delegate
+            {
+                string dir = System.IO.Path.Combine(_baseDir, "logs");
+                if (!Directory.Exists(dir)) dir = _baseDir;
+                OpenExternalUrl(dir);
+            };
+            linkRow.Children.Add(openVaultDirBtn);
             heroText.Children.Add(linkRow);
+
+            _aboutPqcVerifyBannerText = WidgetTheme.MakeSingleLineText("", 10.6, FontWeights.SemiBold, WidgetTheme.BrushEmerald, WidgetTheme.FontMono);
+            _aboutPqcVerifyBanner = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(26, 16, 185, 129)),
+                BorderBrush = WidgetTheme.BrushEmerald,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(9, 4, 9, 4),
+                Margin = new Thickness(0, 4, 0, 0),
+                Visibility = Visibility.Collapsed,
+                Child = _aboutPqcVerifyBannerText
+            };
+            heroText.Children.Add(_aboutPqcVerifyBanner);
 
             Grid.SetColumn(heroText, 1);
             heroGrid.Children.Add(heroText);
             heroCard.Child = heroGrid;
             root.Children.Add(heroCard);
 
-            // 2. Six Concise Capability Modules (Matched to WinSentinel Shield Architecture Style)
-            Grid capGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
-            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-            capGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            capGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            capGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
-            capGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            AddAboutCapabilityCell(capGrid, 0, 0, "🛡", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
-                "Kernel WFP & GeoIP Rules",
-                "Coalesced IPv4/IPv6 supernet & TLD filters across 239 countries/territories with FVEY-aware defaults.");
-            AddAboutCapabilityCell(capGrid, 0, 2, "⚡", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim,
-                "Live Socket & TLS Telemetry",
-                "Real-time TCP/UDP socket attribution with local OpenSSL & X.509 certificate chain inspection.");
-            AddAboutCapabilityCell(capGrid, 0, 4, "⬡", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
-                "Process Forensics & Graphs",
-                "Read-only PID/PPID lineage, Authenticode, SHA-256, Prefetch run counts, and collapsible flow graphs.");
-            AddAboutCapabilityCell(capGrid, 2, 0, "⌕", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim,
-                "Blue Team Log Scanner",
-                "Pinnable multi-criteria historical search across time windows, services, CIDRs, domains & CSV export.");
-            AddAboutCapabilityCell(capGrid, 2, 2, "◈", WidgetTheme.BrushAmber, WidgetTheme.BrushAmberDim,
-                "Minimized HUD & Block Alerts",
-                "Always-on-Top desktop banner with outbound (crimson) and inbound (amber) blocked-traffic flashing.");
-            AddAboutCapabilityCell(capGrid, 2, 4, "🔒", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
-                "Privilege-Separated Guard",
-                "Open read-only visibility for standard users; Windows Admin verification required for policy edits.");
-
-            root.Children.Add(capGrid);
-
-            // 3. Enterprise Stability Guarantees & License Footer (Focused & Brief)
-            Border footerCard = new Border
+            // =====================================================================
+            // 2. INSTALLATION, STORAGE & RELEASE TELEMETRY (Open 6-Col Ribbon + GitHub Strip)
+            // =====================================================================
+            Border secTelemetryHdr = new Border
             {
-                Background = WidgetTheme.BrushCardBg,
-                BorderBrush = WidgetTheme.BrushEmerald,
-                BorderThickness = new Thickness(3, 1, 1, 1),
-                CornerRadius = new CornerRadius(7),
-                Padding = new Thickness(16, 11, 16, 11)
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(2, 0, 2, 5),
+                Margin = new Thickness(0, 0, 0, 6)
             };
+            Grid secTelHdrGrid = new Grid();
+            secTelHdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            secTelHdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            StackPanel fStack = new StackPanel();
-            fStack.Children.Add(new TextBlock
+            TextBlock secTelTitle = WidgetTheme.MakeSingleLineText(
+                "INSTALLATION, STORAGE & RELEASE TELEMETRY",
+                10.4,
+                FontWeights.Bold,
+                WidgetTheme.BrushTextSecondary,
+                WidgetTheme.FontMono);
+            Grid.SetColumn(secTelTitle, 0);
+            secTelHdrGrid.Children.Add(secTelTitle);
+
+            Button refreshAboutBtn = WidgetTheme.MakeTacticalButton("↻ Refresh Telemetry", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
+            refreshAboutBtn.MinHeight = 22;
+            refreshAboutBtn.Click += delegate
             {
-                Text = "Enterprise Stability & Security Guarantees:  100% Local Offline Engine (zero cloud dependencies)  ·  Windows Updates & Core Drivers Uninterrupted  ·  Dynamic WFP Fail-Safe & 15-Minute Temporary Exemptions",
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 11.8,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = WidgetTheme.BrushTextPrimary,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 5)
-            });
+                RefreshUiFromBackend();
+                SetFooterNotice("Refreshed installation, PQC vault & log storage telemetry.");
+            };
+            Grid.SetColumn(refreshAboutBtn, 1);
+            secTelHdrGrid.Children.Add(refreshAboutBtn);
+            secTelemetryHdr.Child = secTelHdrGrid;
+            root.Children.Add(secTelemetryHdr);
 
-            fStack.Children.Add(new TextBlock
+            Grid statRibbon = new Grid { Margin = new Thickness(0, 2, 0, 9) };
+            for (int c = 0; c < 6; c++)
             {
-                Text = "License: CROW INNOVATIONS Non-Commercial Software License (Free for personal, educational, research & internal defensive use; commercial use requires written approval).  |  Maintained by CROW Innovations (https://github.com/CROWInnovations)",
-                FontFamily = WidgetTheme.FontMono,
-                FontSize = 10.8,
-                Foreground = WidgetTheme.BrushTextSecondary,
-                TextWrapping = TextWrapping.Wrap
-            });
+                statRibbon.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            }
 
-            footerCard.Child = fStack;
-            root.Children.Add(footerCard);
+            AddAboutStatRibbonCell(statRibbon, 0, "PQC VAULT & CHAIN", "ML-KEM · ML-DSA", "Initializing…", WidgetTheme.BrushEmerald, true, out _aboutStatPqcVal, out _aboutStatPqcSub);
+            AddAboutStatRibbonCell(statRibbon, 1, "FORENSIC LOG ARCHIVE", "0 B", "7 streams · 0 .gz archives", WidgetTheme.BrushCyan, true, out _aboutStatLogsVal, out _aboutStatLogsSub);
+            AddAboutStatRibbonCell(statRibbon, 2, "INITIAL INSTALL DATE", "—", "Local deployment", WidgetTheme.BrushTextPrimary, true, out _aboutStatInstallVal, out _aboutStatInstallSub);
+            AddAboutStatRibbonCell(statRibbon, 3, "LAST SYSTEM UPDATE", "—", "v" + AppConstants.Version, WidgetTheme.BrushEmerald, true, out _aboutStatUpdateVal, out _aboutStatUpdateSub);
+            AddAboutStatRibbonCell(statRibbon, 4, "OPERATING SYSTEM & WFP", "Windows x64", "Kernel WFP Active", WidgetTheme.BrushTextPrimary, true, out _aboutStatOsVal, out _aboutStatOsSub);
+            AddAboutStatRibbonCell(statRibbon, 5, "ACTIVE POLICY & VAULT", "239 Countries", "FVEY + Vault Active", WidgetTheme.BrushCyan, false, out _aboutStatVaultVal, out _aboutStatVaultSub);
+            root.Children.Add(statRibbon);
+
+            // Slim Inline GitHub Release Check Strip (Strictly On-Demand Click Only — Zero Auto Background Traffic)
+            Border ghStrip = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(120, 11, 17, 28)),
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(0, 1, 0, 1),
+                Padding = new Thickness(10, 5, 10, 5),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            Grid ghGrid = new Grid();
+            ghGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            ghGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            ghGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            ghGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _aboutGhBadgeText = WidgetTheme.MakeSingleLineText("LOCAL OFFLINE", 9.6, FontWeights.Bold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
+            _aboutGhBadgeBorder = new Border
+            {
+                Background = WidgetTheme.BrushCardAltBg,
+                BorderBrush = WidgetTheme.BrushBorderBright,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(8, 1.5, 8, 1.5),
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _aboutGhBadgeText
+            };
+            Grid.SetColumn(_aboutGhBadgeBorder, 0);
+            ghGrid.Children.Add(_aboutGhBadgeBorder);
+
+            _aboutGhDetailText = WidgetTheme.MakeSingleLineText(
+                "Installed: v" + AppConstants.Version + "  ·  GitHub: —  ·  On-demand release check against CROWInnovations/WinSecurePC over TLS 1.2+ (never auto-polls)",
+                10.8,
+                FontWeights.Normal,
+                WidgetTheme.BrushTextSecondary,
+                WidgetTheme.FontMono);
+            Grid.SetColumn(_aboutGhDetailText, 1);
+            ghGrid.Children.Add(_aboutGhDetailText);
+
+            _aboutGhCheckBtn = WidgetTheme.MakeTacticalButton("Check GitHub", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(9, 2.5, 9, 2.5));
+            _aboutGhCheckBtn.MinHeight = 22;
+            _aboutGhCheckBtn.Margin = new Thickness(10, 0, 6, 0);
+            _aboutGhCheckBtn.Click += delegate { CheckGitHubLatestReleaseOnDemand(); };
+            Grid.SetColumn(_aboutGhCheckBtn, 2);
+            ghGrid.Children.Add(_aboutGhCheckBtn);
+
+            Button ghReleasesBtn = WidgetTheme.MakeTacticalButton("Releases ↗", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 2.5, 9, 2.5));
+            ghReleasesBtn.MinHeight = 22;
+            ghReleasesBtn.Click += delegate { OpenExternalUrl("https://github.com/CROWInnovations/WinSecurePC/releases"); };
+            Grid.SetColumn(ghReleasesBtn, 3);
+            ghGrid.Children.Add(ghReleasesBtn);
+
+            ghStrip.Child = ghGrid;
+            root.Children.Add(ghStrip);
+
+            // =====================================================================
+            // 3. CORE DEFENSE ARCHITECTURE (Sleek 2-Column Editorial Matrix — Zero Boxy Cards)
+            // =====================================================================
+            Border archHdr = new Border
+            {
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(2, 0, 2, 5),
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            archHdr.Child = WidgetTheme.MakeSingleLineText(
+                "CORE DEFENSE ARCHITECTURE",
+                10.4,
+                FontWeights.Bold,
+                WidgetTheme.BrushTextSecondary,
+                WidgetTheme.FontMono);
+            root.Children.Add(archHdr);
+
+            Grid archGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            archGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            archGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+            archGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            archGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            archGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            archGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            AddAboutArchitectureItem(archGrid, 0, 0, "🛡", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
+                "Kernel WFP & GeoIP Perimeter", "239 Countries · FVEY Policy",
+                "Atomic kernel-mode IPv4/IPv6 supernet & TLD filtering with anti-lockout guards and 15-minute temporary exemptions.", true);
+
+            AddAboutArchitectureItem(archGrid, 0, 2, "⚡", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim,
+                "Live Socket & TLS X.509 DPI", "OpenSSL · Wire-Speed Attribution",
+                "Sub-second TCP/UDP process & service attribution with local X.509 certificate chain and CA jurisdiction inspection.", true);
+
+            AddAboutArchitectureItem(archGrid, 1, 0, "⬡", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
+                "Traffic Analysis & Lineage Graph", "PE SHA-256 · Registry · Web Frames",
+                "Interactive collapsible flow graph correlating PID/PPID trees, Windows services, registry persistence, and browser ad-frames.", true);
+
+            AddAboutArchitectureItem(archGrid, 1, 2, "◈", WidgetTheme.BrushAmber, WidgetTheme.BrushAmberDim,
+                "Multi-View Access Topology", "RDP 3389 · OpenSSH 22 · UAC 4672",
+                "Tiered, Waterfall, and Host Core Orbit maps tracking remote sessions, KVM console logons, and privilege token switches.", true);
+
+            AddAboutArchitectureItem(archGrid, 2, 0, "⌕", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim,
+                "Blue Team Scanner & GZip Logs", "7 Streams · Transparent .gz Search",
+                "Persistent buffered log streams with automatic loopback noise suppression, proactive .gz rollover, and instant historical search.", false);
+
+            AddAboutArchitectureItem(archGrid, 2, 2, "🔒", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim,
+                "CNSA 2.0 PQC Vault & Admin Guard", "ML-KEM-1024 · ML-DSA-87 · SLH-DSA-256f",
+                "Hybrid ML-KEM-1024 + DPAPI vault wrapping, Dual-PQC SHA-512 hash-chained checkpoints, and .bak self-healing.", false);
+
+            root.Children.Add(archGrid);
+
+            // =====================================================================
+            // 4. SLIM EXECUTIVE SIGNATURE & LICENSE FOOTER
+            // =====================================================================
+            Border sigFooter = new Border
+            {
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(4, 9, 4, 4)
+            };
+            Grid sigGrid = new Grid();
+            sigGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            sigGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock sigLeft = WidgetTheme.MakeSingleLineText(
+                "100% Local Offline Engine  ·  Windows Updates Uninterrupted  ·  CNSA 2.0 Post-Quantum Vault Active",
+                10.8,
+                FontWeights.SemiBold,
+                WidgetTheme.BrushTextSecondary,
+                WidgetTheme.FontUi);
+            Grid.SetColumn(sigLeft, 0);
+            sigGrid.Children.Add(sigLeft);
+
+            TextBlock sigRight = WidgetTheme.MakeSingleLineText(
+                "CROW Innovations Non-Commercial License  ·  github.com/CROWInnovations",
+                10.4,
+                FontWeights.Normal,
+                WidgetTheme.BrushTextMuted,
+                WidgetTheme.FontMono);
+            sigRight.Margin = new Thickness(12, 0, 0, 0);
+            Grid.SetColumn(sigRight, 1);
+            sigGrid.Children.Add(sigRight);
+
+            sigFooter.Child = sigGrid;
+            root.Children.Add(sigFooter);
 
             sv.Content = root;
             host.Children.Add(sv);
             return host;
         }
 
-        private static void AddAboutCapabilityCell(Grid grid, int row, int col, string iconGlyph, Brush accent, Brush accentDim, string title, string summary)
+        private static void AddAboutStatRibbonCell(
+            Grid ribbon,
+            int col,
+            string label,
+            string initialVal,
+            string initialSub,
+            Brush valBrush,
+            bool rightDivider,
+            out TextBlock valBlock,
+            out TextBlock subBlock)
         {
-            Border card = MakeAboutPillarCard(iconGlyph, accent, accentDim, title, summary);
-            Grid.SetRow(card, row);
-            Grid.SetColumn(card, col);
-            grid.Children.Add(card);
+            Border cell = new Border
+            {
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(0, 0, rightDivider ? 1 : 0, 0),
+                Padding = new Thickness(col == 0 ? 4 : 11, 3, 10, 3)
+            };
+            StackPanel sp = new StackPanel();
+            sp.Children.Add(WidgetTheme.MakeSingleLineText(label, 9.2, FontWeights.Bold, WidgetTheme.BrushTextMuted, WidgetTheme.FontMono));
+
+            valBlock = WidgetTheme.MakeSingleLineText(initialVal, 13.0, FontWeights.Bold, valBrush, WidgetTheme.FontMono);
+            valBlock.Margin = new Thickness(0, 2, 0, 1);
+            sp.Children.Add(valBlock);
+
+            subBlock = WidgetTheme.MakeSingleLineText(initialSub, 10.0, FontWeights.Normal, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
+            sp.Children.Add(subBlock);
+
+            cell.Child = sp;
+            Grid.SetColumn(cell, col);
+            ribbon.Children.Add(cell);
+        }
+
+        private static void AddAboutArchitectureItem(
+            Grid grid,
+            int row,
+            int col,
+            string glyph,
+            Brush accent,
+            Brush accentDim,
+            string title,
+            string techTag,
+            string summary,
+            bool bottomBorder)
+        {
+            Border rowHost = new Border
+            {
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(0, 0, 0, bottomBorder ? 1 : 0),
+                Padding = new Thickness(2, 7, 4, 7)
+            };
+
+            Grid g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border iconCircle = new Border
+            {
+                Width = 30,
+                Height = 30,
+                CornerRadius = new CornerRadius(15),
+                Background = accentDim,
+                BorderBrush = accent,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 1, 12, 0),
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            TextBlock icTxt = WidgetTheme.MakeSingleLineText(glyph, 13.5, FontWeights.Bold, accent, WidgetTheme.FontUi);
+            icTxt.HorizontalAlignment = HorizontalAlignment.Center;
+            icTxt.VerticalAlignment = VerticalAlignment.Center;
+            iconCircle.Child = icTxt;
+            Grid.SetColumn(iconCircle, 0);
+            g.Children.Add(iconCircle);
+
+            StackPanel body = new StackPanel();
+            Grid hdrLine = new Grid { Margin = new Thickness(0, 0, 0, 3) };
+            hdrLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdrLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock titleTxt = WidgetTheme.MakeSingleLineText(title, 12.2, FontWeights.Bold, WidgetTheme.BrushTextPrimary, WidgetTheme.FontUi);
+            Grid.SetColumn(titleTxt, 0);
+            hdrLine.Children.Add(titleTxt);
+
+            TextBlock tagTxt = WidgetTheme.MakeSingleLineText(techTag, 9.8, FontWeights.SemiBold, accent, WidgetTheme.FontMono);
+            tagTxt.Margin = new Thickness(8, 0, 0, 0);
+            tagTxt.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(tagTxt, 1);
+            hdrLine.Children.Add(tagTxt);
+            body.Children.Add(hdrLine);
+
+            body.Children.Add(new TextBlock
+            {
+                Text = summary,
+                FontFamily = WidgetTheme.FontUi,
+                FontSize = 11.3,
+                Foreground = WidgetTheme.BrushTextSecondary,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 15.8
+            });
+
+            Grid.SetColumn(body, 1);
+            g.Children.Add(body);
+            rowHost.Child = g;
+
+            Grid.SetRow(rowHost, row);
+            Grid.SetColumn(rowHost, col);
+            grid.Children.Add(rowHost);
         }
 
         private static Border MakeAboutPillBadge(string text, Brush fg, Brush bg)
@@ -3644,71 +5170,204 @@ namespace WinSecurePC.Widget
                 Background = bg,
                 BorderBrush = fg,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(7, 2, 7, 2),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 2, 8, 2),
                 Margin = new Thickness(0, 0, 6, 3),
-                Child = WidgetTheme.MakeSingleLineText(text, 9.8, FontWeights.Bold, fg, WidgetTheme.FontMono)
+                Child = WidgetTheme.MakeSingleLineText(text, 9.5, FontWeights.Bold, fg, WidgetTheme.FontMono)
             };
         }
 
-        private static Border MakeAboutPillarCard(string iconGlyph, Brush accent, Brush accentDim, string statNumber, string statLabel)
+        private void RunLivePqcVaultVerification()
         {
-            Border card = new Border
-            {
-                Background = WidgetTheme.BrushCardBg,
-                BorderBrush = accent,
-                BorderThickness = new Thickness(1, 2.5, 1, 1),
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(16, 14, 16, 14)
-            };
-            Grid g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            SetFooterNotice("Verifying CNSA 2.0 Post-Quantum Vault DEK envelope & SHA-512 Dual-PQC signature chain...");
+            SendBackendCommandAsync(
+                new IpcRequest { Command = "VERIFY_PQC_VAULT" },
+                delegate(IpcResponse r)
+                {
+                    if (r != null && r.Snapshot != null)
+                    {
+                        _lastSnapshot = r.Snapshot;
+                        ApplySnapshotToUi();
+                    }
+                    bool ok = r != null && r.Ok;
+                    string msg = (r != null && !string.IsNullOrEmpty(r.Message))
+                        ? r.Message
+                        : (ok ? "PQC Vault & Chain Verified." : "PQC Vault verification unavailable.");
+                    if (_aboutPqcVerifyBanner != null && _aboutPqcVerifyBannerText != null)
+                    {
+                        _aboutPqcVerifyBannerText.Text = (ok ? "✓ " : "⚠ ") + msg;
+                        _aboutPqcVerifyBannerText.Foreground = ok ? WidgetTheme.BrushEmerald : WidgetTheme.BrushCrimsonBright;
+                        _aboutPqcVerifyBanner.BorderBrush = ok ? WidgetTheme.BrushEmerald : WidgetTheme.BrushCrimson;
+                        _aboutPqcVerifyBanner.Background = ok
+                            ? new SolidColorBrush(Color.FromArgb(26, 16, 185, 129))
+                            : new SolidColorBrush(Color.FromArgb(26, 244, 63, 94));
+                        _aboutPqcVerifyBanner.Visibility = Visibility.Visible;
+                    }
+                    SetFooterNotice(msg);
+                });
+        }
 
-            Border iconBox = new Border
+        private void CheckGitHubLatestReleaseOnDemand()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _ghCheckInFlight, 1) == 1) return;
+            if (_aboutGhBadgeText != null)
             {
-                Width = 42,
-                Height = 42,
-                CornerRadius = new CornerRadius(8),
-                Background = accentDim,
-                BorderBrush = accent,
-                BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 14, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            TextBlock glyphTxt = WidgetTheme.MakeSingleLineText(iconGlyph, 18, FontWeights.Bold, accent, WidgetTheme.FontUi);
-            glyphTxt.HorizontalAlignment = HorizontalAlignment.Center;
-            glyphTxt.VerticalAlignment = VerticalAlignment.Center;
-            iconBox.Child = glyphTxt;
-            Grid.SetColumn(iconBox, 0);
-            g.Children.Add(iconBox);
+                _aboutGhBadgeText.Text = "CHECKING…";
+                _aboutGhBadgeText.Foreground = WidgetTheme.BrushCyan;
+            }
+            if (_aboutGhDetailText != null)
+            {
+                _aboutGhDetailText.Text = "Querying api.github.com/repos/CROWInnovations/WinSecurePC over TLS 1.2+...";
+            }
 
-            StackPanel sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            sp.Children.Add(new TextBlock
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                Text = statNumber,
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 13.0,
-                FontWeight = FontWeights.Bold,
-                Foreground = accent,
-                TextWrapping = TextWrapping.NoWrap,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 0, 0, 2)
+                string remoteVer = null;
+                string errMsg = null;
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                    remoteVer = TryFetchGitHubTag("https://api.github.com/repos/CROWInnovations/WinSecurePC/releases/latest", "tag_name");
+                    if (string.IsNullOrEmpty(remoteVer))
+                    {
+                        remoteVer = TryFetchGitHubTag("https://api.github.com/repos/CROWInnovations/WinSecurePC/tags?per_page=1", "name");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errMsg = ex.Message;
+                }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref _ghCheckInFlight, 0);
+                }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_forceExit || _aboutGhBadgeText == null || _aboutGhDetailText == null) return;
+                    if (!string.IsNullOrEmpty(remoteVer))
+                    {
+                        string cleanRemote = remoteVer.Trim().TrimStart('v', 'V');
+                        int cmp = CompareSemverStrings(AppConstants.Version, cleanRemote);
+                        if (cmp >= 0)
+                        {
+                            _aboutGhBadgeText.Text = "UP TO DATE";
+                            _aboutGhBadgeText.Foreground = WidgetTheme.BrushEmerald;
+                            _aboutGhBadgeBorder.BorderBrush = WidgetTheme.BrushEmerald;
+                            _aboutGhBadgeBorder.Background = WidgetTheme.BrushEmeraldDim;
+                            _aboutGhDetailText.Text = string.Format(
+                                "Installed: v{0}  ·  GitHub Latest: v{1}  ·  Local build is current or ahead of published release",
+                                AppConstants.Version, cleanRemote);
+                        }
+                        else
+                        {
+                            _aboutGhBadgeText.Text = "UPDATE AVAILABLE";
+                            _aboutGhBadgeText.Foreground = WidgetTheme.BrushAmberBright;
+                            _aboutGhBadgeBorder.BorderBrush = WidgetTheme.BrushAmber;
+                            _aboutGhBadgeBorder.Background = WidgetTheme.BrushAmberDim;
+                            _aboutGhDetailText.Text = string.Format(
+                                "Installed: v{0}  ·  GitHub Latest: v{1}  ·  A newer release is available on GitHub",
+                                AppConstants.Version, cleanRemote);
+                        }
+                        SetFooterNotice("GitHub release check completed: Installed v" + AppConstants.Version + " vs GitHub v" + cleanRemote + ".");
+                    }
+                    else
+                    {
+                        _aboutGhBadgeText.Text = "OFFLINE / PRIVATE";
+                        _aboutGhBadgeText.Foreground = WidgetTheme.BrushAmberBright;
+                        _aboutGhBadgeBorder.BorderBrush = WidgetTheme.BrushAmber;
+                        _aboutGhBadgeBorder.Background = WidgetTheme.BrushCardAltBg;
+                        _aboutGhDetailText.Text = "Installed: v" + AppConstants.Version + "  ·  No public GitHub release tag returned (" + (errMsg ?? "HTTP/Repo check") + ")";
+                    }
+                }));
             });
-            sp.Children.Add(new TextBlock
+        }
+
+        private static string TryFetchGitHubTag(string apiUrl, string jsonKey)
+        {
+            try
             {
-                Text = statLabel,
-                FontFamily = WidgetTheme.FontUi,
-                FontSize = 11.5,
-                FontWeight = FontWeights.Normal,
-                Foreground = WidgetTheme.BrushTextSecondary,
-                TextWrapping = TextWrapping.Wrap,
-                LineHeight = 15.8
-            });
-            Grid.SetColumn(sp, 1);
-            g.Children.Add(sp);
-            card.Child = g;
-            return card;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(apiUrl);
+                req.Method = "GET";
+                req.UserAgent = "WinSecurePC/" + AppConstants.Version;
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = 6000;
+                req.ReadWriteTimeout = 6000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream st = resp.GetResponseStream())
+                {
+                    if (st == null) return null;
+                    using (StreamReader sr = new StreamReader(st, Encoding.UTF8))
+                    {
+                        string body = sr.ReadToEnd();
+                        Match m = Regex.Match(body ?? "", "\"" + Regex.Escape(jsonKey) + "\"\\s*:\\s*\"([^\"]+)\"");
+                        if (m.Success) return m.Groups[1].Value;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private static int CompareSemverStrings(string localVer, string remoteVer)
+        {
+            string[] a = (localVer ?? "0.0.0").Split('.');
+            string[] b = (remoteVer ?? "0.0.0").Split('.');
+            int len = Math.Max(a.Length, b.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int va = 0, vb = 0;
+                if (i < a.Length) int.TryParse(a[i], out va);
+                if (i < b.Length) int.TryParse(b[i], out vb);
+                if (va != vb) return va.CompareTo(vb);
+            }
+            return 0;
+        }
+
+        private void ApplyAboutTelemetryFromSnapshot(TelemetrySnapshot s)
+        {
+            if (s == null || _aboutStatPqcVal == null) return;
+
+            PqcVaultStatusInfo pqc = s.PqcStatus ?? new PqcVaultStatusInfo();
+            AboutSystemMetaInfo meta = s.AboutMeta ?? new AboutSystemMetaInfo();
+
+            bool cnsa = pqc.Cnsa20Compliant;
+            if (_aboutPqcCalloutTierText != null)
+            {
+                _aboutPqcCalloutTierText.Text = cnsa
+                    ? (pqc.PqcTier + " · FIPS 203/204/205")
+                    : (pqc.PqcTier + " · DPAPI + SHA-512");
+                _aboutPqcCalloutTierText.Foreground = cnsa ? WidgetTheme.BrushCyan : WidgetTheme.BrushAmberBright;
+            }
+
+            _aboutStatPqcVal.Text = cnsa ? "ML-KEM · ML-DSA" : "DPAPI · RSA-4096";
+            _aboutStatPqcVal.Foreground = pqc.VaultVerified ? WidgetTheme.BrushEmerald : WidgetTheme.BrushAmberBright;
+            _aboutStatPqcSub.Text = string.Format(
+                "{0} ckpt{1} · {2}",
+                pqc.CheckpointsCount,
+                pqc.CheckpointsCount == 1 ? "" : "s",
+                pqc.SecondarySignatureAlgorithm ?? "SLH-DSA-256f");
+
+            _aboutStatLogsVal.Text = string.IsNullOrEmpty(meta.LogsSizeFormatted) ? "0 B" : meta.LogsSizeFormatted;
+            _aboutStatLogsSub.Text = string.IsNullOrEmpty(meta.LogsDetailText) ? "7 streams · 0 .gz archives" : meta.LogsDetailText;
+
+            _aboutStatInstallVal.Text = string.IsNullOrEmpty(meta.InstallDateShort) ? "—" : meta.InstallDateShort;
+            _aboutStatInstallSub.Text = string.IsNullOrEmpty(meta.InstallDateDetail) ? "Local deployment" : meta.InstallDateDetail;
+
+            _aboutStatUpdateVal.Text = string.IsNullOrEmpty(meta.LastUpdateShort) ? "—" : meta.LastUpdateShort;
+            _aboutStatUpdateSub.Text = string.IsNullOrEmpty(meta.LastUpdateDetail) ? ("v" + AppConstants.Version) : meta.LastUpdateDetail;
+
+            _aboutStatOsVal.Text = string.IsNullOrEmpty(meta.HostOsDisplay) ? "Windows x64" : meta.HostOsDisplay;
+            _aboutStatOsSub.Text = string.IsNullOrEmpty(meta.HostBuildDetail) ? "Kernel WFP Active" : meta.HostBuildDetail;
+
+            int allowCnt = (s.Policy != null && s.Policy.Allowlist != null) ? s.Policy.Allowlist.Count : 0;
+            int muteCnt = (s.Policy != null && s.Policy.IgnoredRules != null) ? s.Policy.IgnoredRules.Count : 0;
+            _aboutStatVaultVal.Text = !string.IsNullOrEmpty(pqc.DekFingerprintShort) && pqc.DekFingerprintShort != "—"
+                ? ("Key " + pqc.DekFingerprintShort.Substring(0, Math.Min(10, pqc.DekFingerprintShort.Length)) + "…")
+                : (s.GeoIpCountriesCount + " Countries");
+            _aboutStatVaultSub.Text = string.Format("{0} Allow · {1} Muted · {2} Sealed", allowCnt, muteCnt, pqc.SealedArtifactsCount);
         }
 
         private static void OpenExternalUrl(string url)
@@ -3905,19 +5564,38 @@ namespace WinSecurePC.Widget
             });
         }
 
+        private static Brush GetDeckTabAccent(int tabIndex)
+        {
+            if (tabIndex == 0) return WidgetTheme.BrushEmerald;
+            if (tabIndex == 1) return WidgetTheme.BrushCrimson;
+            if (tabIndex == 2) return WidgetTheme.BrushCyan;
+            if (tabIndex == 3) return WidgetTheme.BrushEmerald;
+            if (tabIndex == 4) return WidgetTheme.BrushCyan;
+            if (tabIndex == 5) return WidgetTheme.BrushCrimsonBright;
+            if (tabIndex == 6) return WidgetTheme.BrushEmerald;
+            if (tabIndex == 7) return WidgetTheme.BrushEmerald;
+            if (tabIndex == 8) return WidgetTheme.BrushAmber;
+            if (tabIndex == 9) return WidgetTheme.BrushCyan;
+            if (tabIndex == 10) return WidgetTheme.BrushEmerald;
+            return WidgetTheme.BrushCyan;
+        }
+
         public void SelectTab(int index)
         {
+            if (index < 0 || index >= _tabPanels.Length) index = 0;
             _activeTabIndex = index;
-            bool inCardDeck = (index >= 0 && index <= 2);
 
-            if (_cardDeckHost != null) _cardDeckHost.Visibility = inCardDeck ? Visibility.Visible : Visibility.Collapsed;
-            if (_otherPagesHost != null) _otherPagesHost.Visibility = inCardDeck ? Visibility.Collapsed : Visibility.Visible;
-
-            Brush[] deckAccents = new Brush[] { WidgetTheme.BrushEmerald, WidgetTheme.BrushCrimson, WidgetTheme.BrushCyan };
-            if (inCardDeck && _cardDeckFrontBorder != null)
+            if (_cardDeckFrontBorder != null)
             {
-                _cardDeckFrontBorder.BorderBrush = deckAccents[index];
-                _cardDeckFrontBorder.CornerRadius = index == 0 ? new CornerRadius(0, 8, 8, 8) : new CornerRadius(8, 8, 8, 8);
+                _cardDeckFrontBorder.BorderBrush = GetDeckTabAccent(index);
+                _cardDeckFrontBorder.CornerRadius = index == 0 ? new CornerRadius(0, 7, 7, 7) : new CornerRadius(7, 7, 7, 7);
+            }
+
+            // Show Tactical Sub-Toolbar on table/policy views; keep full vertical space on full-deck workspaces (Traffic Analysis, Access Logging, Settings, About)
+            if (_tacticalSubToolbar != null)
+            {
+                bool showSubBar = (index == 0 || index == 1 || index == 2 || index == 3 || index == 4 || index == 7 || index == 8);
+                _tacticalSubToolbar.Visibility = showSubBar ? Visibility.Visible : Visibility.Collapsed;
             }
 
             for (int i = 0; i < _tabPanels.Length; i++)
@@ -3925,28 +5603,16 @@ namespace WinSecurePC.Widget
                 bool active = i == index;
                 _tabPanels[i].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
 
-                if (i <= 2)
-                {
-                    // Card-Deck Folder Tabs ("Live Connections", "Blocked", "Logging")
-                    Brush acc = deckAccents[i];
-                    _tabButtons[i].Background = active ? WidgetTheme.BrushCardBg : WidgetTheme.BrushHeaderBg;
-                    _tabButtons[i].BorderBrush = active ? acc : WidgetTheme.BrushBorder;
-                    _tabButtons[i].Foreground = active ? acc : WidgetTheme.BrushTextSecondary;
-                    _tabButtons[i].BorderThickness = active ? new Thickness(1, 2.5, 1, 0) : new Thickness(1, 1, 1, 0);
-                    _tabButtons[i].Margin = active ? new Thickness(0, 0, 2, -1) : new Thickness(0, 3, 2, 0);
-                    Panel.SetZIndex(_tabButtons[i], active ? 10 : (3 - i));
-                }
-                else
-                {
-                    Brush tabAcc = i == 5 ? WidgetTheme.BrushAmber : WidgetTheme.BrushEmerald;
-                    Brush tabBg = i == 5 ? WidgetTheme.BrushAmberDim : WidgetTheme.BrushEmeraldDim;
-                    _tabButtons[i].Background = active ? tabBg : WidgetTheme.BrushCardBg;
-                    _tabButtons[i].BorderBrush = active ? tabAcc : WidgetTheme.BrushBorder;
-                    _tabButtons[i].Foreground = active ? tabAcc : WidgetTheme.BrushTextSecondary;
-                }
+                Brush acc = GetDeckTabAccent(i);
+                _tabButtons[i].Background = active ? WidgetTheme.BrushCardBg : WidgetTheme.BrushHeaderBg;
+                _tabButtons[i].BorderBrush = active ? acc : WidgetTheme.BrushBorder;
+                _tabButtons[i].Foreground = active ? acc : WidgetTheme.BrushTextSecondary;
+                _tabButtons[i].BorderThickness = active ? new Thickness(1, 2.2, 1, 0) : new Thickness(1, 1, 1, 0);
+                _tabButtons[i].Margin = active ? new Thickness(0, 0, 2, -1) : new Thickness(0, 2, 2, 0);
+                Panel.SetZIndex(_tabButtons[i], active ? 10 : 2);
             }
 
-            ApplyGridsFromSnapshot();
+            ApplyGridsFromSnapshot(true);
             if (index == 2 && !_loggingShowcaseLocked)
             {
                 ExecuteLogScan();
@@ -3954,6 +5620,18 @@ namespace WinSecurePC.Widget
             else if (index == 5)
             {
                 RefreshForensicTargetCombo();
+            }
+            else if (index == 9 && !_accessShowcaseLocked)
+            {
+                if (_accessWorkspace != null)
+                {
+                    _accessWorkspace.RequestQueryNow(false);
+                }
+            }
+            else if (index == 10 && !_settingsShowcaseLocked)
+            {
+                string selStream = _settingsWorkspace != null ? _settingsWorkspace.SelectedStreamFile : "winsecurepc-app.log";
+                RequestLoadSoftwareLogStream(selStream);
             }
 
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
@@ -4381,12 +6059,36 @@ namespace WinSecurePC.Widget
             _trayContextMenu.Items.Add(_trayStatusMenuItem);
             _trayContextMenu.Items.Add("-");
             _trayContextMenu.Items.Add("Open WinSecurePC", null, delegate { Dispatcher.BeginInvoke(new Action(delegate { ExpandToMainWindow(); })); });
-            _trayContextMenu.Items.Add("Open Logging & History", null, delegate
+            _trayContextMenu.Items.Add("Open Traffic Analysis", null, delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    ExpandToMainWindow();
+                    SelectTab(5);
+                }));
+            });
+            _trayContextMenu.Items.Add("Open Access Logging", null, delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    ExpandToMainWindow();
+                    SelectTab(9);
+                }));
+            });
+            _trayContextMenu.Items.Add("Open Logging & Scanner", null, delegate
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     ExpandToMainWindow();
                     SelectTab(2);
+                }));
+            });
+            _trayContextMenu.Items.Add("Open Settings & Log Policy", null, delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    ExpandToMainWindow();
+                    SelectTab(10);
                 }));
             });
             _trayContextMenu.Items.Add("-");
@@ -4657,11 +6359,47 @@ namespace WinSecurePC.Widget
             _cardAllowedVal.Text = s.ActiveAllowedConnections.ToString("N0");
             _cardAllowedSub.Text = string.Format("{0:N0} sessions logged", s.TotalTrackedSession);
 
+            bool hasAckWatermark = !string.IsNullOrEmpty(s.LastAckUtcIso) || (s.Policy != null && !string.IsNullOrEmpty(s.Policy.LastAckUtcIso));
             _cardOutBlockVal.Text = s.TotalBlockedOutbound.ToString("N0");
-            _cardOutBlockSub.Text = s.TotalBlockedOutbound > 0 ? "Outbound geo/TLD blocks!" : "Zero outbound leaks";
+            _cardOutBlockSub.Text = hasAckWatermark
+                ? (s.UnackedBlockedOutbound > 0 ? (s.UnackedBlockedOutbound + " new unack'd") : "All ack'd · View")
+                : (s.TotalBlockedOutbound > 0 ? "Outbound geo/TLD blocks!" : "Zero outbound leaks");
 
             _cardInBlockVal.Text = s.TotalBlockedInbound.ToString("N0");
-            _cardInBlockSub.Text = "Inbound perimeter drops";
+            _cardInBlockSub.Text = hasAckWatermark
+                ? (s.UnackedBlockedInbound > 0 ? (s.UnackedBlockedInbound + " new unack'd") : "All ack'd · View")
+                : "Inbound perimeter drops";
+
+            if (_tabButtons != null && _tabButtons.Length > 8)
+            {
+                int lanCnt = s.ActiveLanPeers != null ? s.ActiveLanPeers.Count : 0;
+                int igRulesCnt = (s.Policy != null && s.Policy.IgnoredRules != null) ? s.Policy.IgnoredRules.Count : 0;
+                string nextLanLbl = lanCnt > 0 ? ("Local Network (" + lanCnt + ")") : "Local Network (LAN)";
+                string nextIgLbl = igRulesCnt > 0 ? ("Ignored (" + igRulesCnt + ")") : "Ignored";
+                if (!string.Equals(_lastLanTabLabel, nextLanLbl, StringComparison.Ordinal))
+                {
+                    _lastLanTabLabel = nextLanLbl;
+                    Button freshLan = WidgetTheme.MakeCardDeckTabButton(nextLanLbl, _tabButtons[7].Foreground, _tabButtons[7].Background, _tabButtons[7].BorderBrush, _tabButtons[7].Padding);
+                    _tabButtons[7].Template = freshLan.Template;
+                }
+                if (!string.Equals(_lastIgnoredTabLabel, nextIgLbl, StringComparison.Ordinal))
+                {
+                    _lastIgnoredTabLabel = nextIgLbl;
+                    Button freshIg = WidgetTheme.MakeCardDeckTabButton(nextIgLbl, _tabButtons[8].Foreground, _tabButtons[8].Background, _tabButtons[8].BorderBrush, _tabButtons[8].Padding);
+                    _tabButtons[8].Template = freshIg.Template;
+                }
+            }
+
+            if (_hdrAckAlertsBtn != null)
+            {
+                long unacked = Math.Max(0, s.UnackedBlockedOutbound) + Math.Max(0, s.UnackedBlockedInbound);
+                string ackText = unacked > 0 ? ("✓ Ack Alerts (" + unacked + ")") : "✓ Ack Alerts";
+                Button ackStyled = unacked > 0
+                    ? WidgetTheme.MakeTacticalButton(ackText, WidgetTheme.BrushAmberBright, WidgetTheme.BrushAmberDim, WidgetTheme.BrushAmber, new Thickness(9, 2, 9, 2))
+                    : WidgetTheme.MakeTacticalButton(ackText, WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(9, 2, 9, 2));
+                _hdrAckAlertsBtn.Template = ackStyled.Template;
+                _hdrAckAlertsBtn.Foreground = unacked > 0 ? WidgetTheme.BrushAmberBright : WidgetTheme.BrushEmerald;
+            }
 
             _cardPrimaryGeoVal.Text = string.Format("{0} · {1} · {2}", s.BlockedChina, s.BlockedRussia, s.BlockedIran);
             _cardRegionalGeoVal.Text = string.Format("{0} · {1} · {2}", s.BlockedMiddleEast, s.BlockedAsiaPacific, s.BlockedDomains);
@@ -4701,16 +6439,36 @@ namespace WinSecurePC.Widget
             _footerLeftText.Text = serviceRunning
                 ? ("Service Running (Auto-Start) · " + s.WfpStatusDetail)
                 : s.WfpStatusDetail;
-            _footerRightText.Text = string.Format("GeoIP {0} ({1} CC) · FVEY+US Terr. Tracked", s.GeoIpBuiltUtc, s.GeoIpCountriesCount);
+            string pqcBadge = (s.PqcStatus != null && s.PqcStatus.Cnsa20Compliant)
+                ? "CNSA 2.0 Dual-PQC"
+                : "DPAPI+SHA512 Vault";
+            _footerRightText.Text = string.Format("{0} · GeoIP {1} ({2} CC) · FVEY Tracked", pqcBadge, s.GeoIpBuiltUtc, s.GeoIpCountriesCount);
 
+            ApplyAboutTelemetryFromSnapshot(s);
             ApplyGridsFromSnapshot();
             RefreshForensicTargetCombo();
+            if (_activeTabIndex == 9 && !_accessShowcaseLocked && !_isBannerMode && !_isHiddenInTray && _accessWorkspace != null)
+            {
+                if ((DateTime.UtcNow - _lastAccessAutoSyncUtc).TotalSeconds >= 6.0)
+                {
+                    _accessWorkspace.RequestQueryNow(false);
+                }
+            }
             RedrawAllSparklines();
         }
 
         private void ApplyGridsFromSnapshot()
         {
+            ApplyGridsFromSnapshot(false);
+        }
+
+        private void ApplyGridsFromSnapshot(bool forceBypassPause)
+        {
             if (_lastSnapshot == null) return;
+            if (_pauseLiveTables && !forceBypassPause && (_activeTabIndex == 0 || _activeTabIndex == 1 || _activeTabIndex == 7))
+            {
+                return;
+            }
             string q = (_searchBox != null ? _searchBox.Text : "") ?? "";
             q = q.Trim();
 
@@ -4733,18 +6491,67 @@ namespace WinSecurePC.Widget
             else if (_activeTabIndex == 1 && _blockedGrid != null)
             {
                 List<FirewallEventRecord> src = _lastSnapshot.RecentBlockedEvents ?? new List<FirewallEventRecord>();
-                List<FirewallEventRecord> list = src;
-                if (!string.IsNullOrEmpty(q))
+                string dirMode = BlockedDirFilters[_blockedDirIdx];
+                List<FirewallEventRecord> list = new List<FirewallEventRecord>(src.Count);
+                for (int i = 0; i < src.Count; i++)
                 {
-                    list = new List<FirewallEventRecord>();
-                    for (int i = 0; i < src.Count; i++)
-                    {
-                        FirewallEventRecord b = src[i];
-                        if (MatchesQuery(q, b.ProcessDisplay, b.SourceEndpoint, b.DestinationEndpoint, b.Domain, b.RemoteIp, b.CountryCode, b.CountryName, b.FirewallProfile, b.InterfaceName, b.Reason, b.Direction))
-                            list.Add(b);
-                    }
+                    FirewallEventRecord b = src[i];
+                    if (b == null) continue;
+                    if (!_showAckedBlockedHistory && b.IsAcked) continue;
+                    if (dirMode != "ALL" && !string.Equals(b.Direction, dirMode, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.IsNullOrEmpty(q) && !MatchesQuery(q, b.ProcessDisplay, b.SourceEndpoint, b.DestinationEndpoint, b.Domain, b.RemoteIp, b.CountryCode, b.CountryName, b.FirewallProfile, b.InterfaceName, b.Reason, b.Direction))
+                        continue;
+                    list.Add(b);
                 }
                 SyncBlockedEventsSmooth(list);
+            }
+            else if (_activeTabIndex == 7 && _lanGrid != null)
+            {
+                List<LanPeerRecord> lanSrc = _lastSnapshot.ActiveLanPeers ?? new List<LanPeerRecord>();
+                List<LanPeerRecord> lanRows = new List<LanPeerRecord>(lanSrc.Count);
+                int physCount = 0;
+                int vmCount = 0;
+                for (int i = 0; i < lanSrc.Count; i++)
+                {
+                    LanPeerRecord p = lanSrc[i];
+                    if (p == null) continue;
+                    if (p.ScopeBadge == "CONTAINER / VM") vmCount++;
+                    else physCount++;
+                    if (!string.IsNullOrEmpty(q) && !MatchesQuery(q, p.PeerIp, p.MacAddress, p.ScopeBadge, p.NeighborState, p.ActiveServices, p.ProcessSummary, p.InterfaceName, p.FirewallProfile))
+                        continue;
+                    lanRows.Add(p);
+                }
+                if (_lanSummaryText != null)
+                {
+                    _lanSummaryText.Text = string.Format(
+                        "Local Network & Virtual Switches — {0} Physical LAN Peer(s)  ·  {1} Container / VM Endpoint(s)  (Active Sockets + ARP Neighbors · Symmetric WFP Permits Active)",
+                        physCount, vmCount);
+                }
+                BindGridPreservingSort(_lanGrid, lanRows);
+            }
+            else if (_activeTabIndex == 8 && _ignoredGrid != null)
+            {
+                List<IgnoreRuleEntry> igSrc = (_lastSnapshot.Policy != null && _lastSnapshot.Policy.IgnoredRules != null)
+                    ? _lastSnapshot.Policy.IgnoredRules
+                    : new List<IgnoreRuleEntry>();
+                List<IgnoreRuleEntry> igRows = new List<IgnoreRuleEntry>(igSrc.Count);
+                for (int i = 0; i < igSrc.Count; i++)
+                {
+                    IgnoreRuleEntry ir = igSrc[i];
+                    if (ir == null) continue;
+                    if (!string.IsNullOrEmpty(q) && !MatchesQuery(q, ir.Id, ir.Scope, ir.ProcessName, ir.TargetValue, ir.Note))
+                        continue;
+                    igRows.Add(ir);
+                }
+                if (_ignoredSummaryText != null)
+                {
+                    _ignoredSummaryText.Text = string.Format(
+                        "Ignored UI Noise Rules ({0} rule(s) · {1} live + {2} blocked row(s) hidden from HUD) — 100% of Kernel WFP Enforcement & Disk Audit Logging Remain Active",
+                        igSrc.Count,
+                        _lastSnapshot.IgnoredActiveConnectionsCount,
+                        _lastSnapshot.IgnoredBlockedEventsCount);
+                }
+                BindGridPreservingSort(_ignoredGrid, igRows);
             }
             else if (_activeTabIndex == 2 && _loggingGrid != null)
             {
@@ -5275,6 +7082,7 @@ namespace WinSecurePC.Widget
 
         private void CleanupResourcesOnExit()
         {
+            LiveMapPopoutWindow.CloseAllOpenWindows();
             if (_uiTimer != null) _uiTimer.Stop();
             if (_bannerFlashTimer != null) _bannerFlashTimer.Stop();
             if (_trayIcon != null)

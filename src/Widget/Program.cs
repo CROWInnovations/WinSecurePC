@@ -277,6 +277,7 @@ namespace WinSecurePC.Widget
             QuickBlockDialog qbWin = null;
             AdminPasswordDialog authWin = null;
             VirusTotalWindow vtWin = null;
+            LiveMapPopoutWindow popoutWin = null;
             double preCloseW = 0;
             double preCloseH = 0;
 
@@ -393,7 +394,32 @@ namespace WinSecurePC.Widget
                 }
                 else if (step == 9)
                 {
+                    // Capture all 3 Traffic Analysis viewpoints (Tiered Flow, Waterfall, Host Core Orbit) and verify Reset to Default!
                     win.SaveRenderedPng(Path.Combine(outDir, "11-expanded-forensics.png"));
+
+                    win.SwitchForensicsViewpointShowcase(ForensicsWorkspaceControl.ViewWaterfall);
+                    if (win.ForensicsActiveViewpoint != ForensicsWorkspaceControl.ViewWaterfall)
+                    {
+                        throw new InvalidOperationException("Traffic Analysis failed to switch to Waterfall viewpoint!");
+                    }
+                    win.SaveRenderedPng(Path.Combine(outDir, "24-forensics-waterfall.png"));
+
+                    win.SwitchForensicsViewpointShowcase(ForensicsWorkspaceControl.ViewHostCoreOrbit);
+                    if (win.ForensicsActiveViewpoint != ForensicsWorkspaceControl.ViewHostCoreOrbit)
+                    {
+                        throw new InvalidOperationException("Traffic Analysis failed to switch to Host Core Orbit viewpoint!");
+                    }
+                    win.SaveRenderedPng(Path.Combine(outDir, "25-forensics-host-core-orbit.png"));
+
+                    // Collapse legs + resize card in Orbit, then verify Reset to Default restores Tiered Flow & expands all cards!
+                    win.CollapseForensicGraphLegShowcase("reg_0");
+                    win.ResizeForensicGraphCardShowcase("adframe_0", 470, 88);
+                    win.ResetForensicsMapShowcase();
+                    if (win.ForensicsActiveViewpoint != ForensicsWorkspaceControl.ViewTieredFlow)
+                    {
+                        throw new InvalidOperationException("Traffic Analysis Reset to Default failed to restore TieredFlow viewpoint!");
+                    }
+
                     // Collapse unrelated legs (reg_0, web_1 -> net_1, child_0) into chrome.exe (+4 folded),
                     // resize adframe_0 card, and save the focused news-portal.example.com -> Ad Frame -> rtb-pixel.example.ru leg as a photo!
                     win.CollapseForensicGraphLegShowcase("reg_0");
@@ -402,10 +428,8 @@ namespace WinSecurePC.Widget
                     win.ResizeForensicGraphCardShowcase("adframe_0", 470, 88);
                     win.SaveForensicFlowGraphPhotoShowcase(Path.Combine(outDir, "15-flowgraph-collapsed-leg-photo.png"));
                     win.SaveRenderedPng(Path.Combine(outDir, "16-forensics-collapsed-leg-view.png"));
-                    // Expand collapsed legs back via right-click expand logic before testing popup
-                    win.ExpandForensicGraphLegShowcase("reg_0");
-                    win.ExpandForensicGraphLegShowcase("web_1");
-                    win.ExpandForensicGraphLegShowcase("child_0");
+                    // Reset back cleanly before testing popup
+                    win.ResetForensicsMapShowcase();
                     win.OpenForensicNodePopupShowcase("adframe_0");
                 }
                 else if (step == 10)
@@ -461,11 +485,387 @@ namespace WinSecurePC.Widget
                         vtWin.Close();
                         vtWin = null;
                     }
+                    win.SelectTab(7);
+                }
+                else if (step == 16)
+                {
+                    win.SaveRenderedPng(Path.Combine(outDir, "17-expanded-local-lan.png"));
+                    win.SelectTab(8);
+                }
+                else if (step == 17)
+                {
+                    win.SaveRenderedPng(Path.Combine(outDir, "18-expanded-ignored-noise.png"));
+                    win.DrillDownFromKpiCard(1, "OUT");
+                    win.DrillDownFromKpiCard(1, "IN");
+                    win.DrillDownFromKpiCard(0, "ALL");
+                    win.InjectAccessTopologyShowcaseReport(BuildSampleAccessTopologyReport());
+                    win.SelectTab(9);
+                }
+                else if (step == 18)
+                {
+                    win.SaveRenderedPng(Path.Combine(outDir, "19-access-tiered-flow.png"));
+                    win.SwitchAccessViewpointShowcase(AccessFlowWorkspaceControl.ViewWaterfall);
+                }
+                else if (step == 19)
+                {
+                    win.SaveRenderedPng(Path.Combine(outDir, "20-access-waterfall.png"));
+                    win.SwitchAccessViewpointShowcase(AccessFlowWorkspaceControl.ViewHostCoreOrbit);
+                }
+                else if (step == 20)
+                {
+                    win.SaveRenderedPng(Path.Combine(outDir, "21-access-host-core-orbit.png"));
+                    win.ResetAccessMapShowcase();
+                    if (win.AccessActiveViewpoint != AccessFlowWorkspaceControl.ViewTieredFlow)
+                    {
+                        throw new InvalidOperationException("Access Logging Reset to Default failed to restore TieredFlow viewpoint!");
+                    }
+                    popoutWin = win.OpenAccessPopoutShowcase();
+                }
+                else if (step == 21)
+                {
+                    if (popoutWin == null || popoutWin.Owner != null || !popoutWin.ShowInTaskbar || !popoutWin.IsVisible || !popoutWin.IsFullscreen)
+                    {
+                        throw new InvalidOperationException("LiveMapPopoutWindow must open in Full Screen with Owner == null, ShowInTaskbar == true, and IsVisible == true!");
+                    }
+                    if (!win.VerifyAccessPopoutInteractiveUnlock())
+                    {
+                        throw new InvalidOperationException("Access Logging Full Screen map objects must be interactive and draggable (unlocked)!");
+                    }
+                    popoutWin.SaveRenderedPng(Path.Combine(outDir, "22-live-map-popout-window.png"));
+
+                    // Verify minimizing MainWidgetWindow to Always-on-Top banner leaves modeless pop-out window visible!
+                    win.MinimizeToAlwaysOnTopBanner();
+                    if (!popoutWin.IsVisible)
+                    {
+                        throw new InvalidOperationException("Minimizing MainWidgetWindow to banner must NOT hide open LiveMapPopoutWindow!");
+                    }
+                    popoutWin.Close();
+                    popoutWin = null;
+                    win.ExpandToMainWindow();
+
+                    // Also verify Traffic Analysis Full Screen pop-out opens in Full Screen with unlocked interactive cards!
+                    LiveMapPopoutWindow fPop = win.OpenForensicsPopoutShowcase();
+                    if (fPop == null || !fPop.IsFullscreen || !win.VerifyForensicsPopoutInteractiveUnlock())
+                    {
+                        throw new InvalidOperationException("Traffic Analysis Full Screen map objects must be interactive and draggable (unlocked)!");
+                    }
+                    fPop.Close();
+
+                    win.InjectSettingsShowcaseReport(BuildSampleSoftwareLogsReport());
+                    win.SelectTab(10);
+                }
+                else if (step == 22)
+                {
+                    win.SaveRenderedPng(Path.Combine(outDir, "23-expanded-settings-logs.png"));
                     stepTimer.Stop();
                     win.ForceShutdownCleanly();
                 }
             };
             stepTimer.Start();
+        }
+
+        private static AccessTopologyReport BuildSampleAccessTopologyReport()
+        {
+            DateTime nowLocal = DateTime.Today.AddHours(14).AddMinutes(25);
+            List<AccessLedgerEventRow> hist = new List<AccessLedgerEventRow>();
+            string[] sampleHours = new string[] { "09:12:04", "10:40:18", "11:15:52", "13:05:33", "14:18:10" };
+
+            for (int d = 6; d >= 0; d--)
+            {
+                string day = DateTime.Today.AddDays(-d).ToString("yyyy-MM-dd");
+                DateTime dayUtc = DateTime.Parse(day + " 11:15:00").ToUniversalTime();
+
+                hist.Add(new AccessLedgerEventRow
+                {
+                    RecordKey = "DEMO:CON:" + d,
+                    TimestampUtcIso = dayUtc.ToString("o"),
+                    TimestampLocal = day + " " + sampleHours[d % sampleHours.Length],
+                    VectorKind = "Console",
+                    EventCodeDisplay = "4624 (Type 2)",
+                    SourceIp = "Physical / KVM Console",
+                    Hostname = "SECOPS-WORKSTATION",
+                    AccountDisplay = "CORP\\secops-admin",
+                    PrivilegeDisplay = "Interactive Workstation Token",
+                    StatusBadge = "AUTHENTICATED",
+                    Detail = "Local console interactive logon",
+                    CallerPid = 864,
+                    CallerProcessName = "winlogon.exe",
+                    CallerProcessPath = @"C:\Windows\System32\winlogon.exe",
+                    AssociatedService = "Windows Logon User Interface Host"
+                });
+
+                if (d % 2 == 0)
+                {
+                    hist.Add(new AccessLedgerEventRow
+                    {
+                        RecordKey = "DEMO:SSH:" + d,
+                        TimestampUtcIso = dayUtc.AddMinutes(25).ToString("o"),
+                        TimestampLocal = day + " 12:20:15",
+                        VectorKind = "SSH",
+                        EventCodeDisplay = "OpenSSH (publickey)",
+                        SourceIp = "198.51.100.24",
+                        Hostname = "bastion-01.corp.example",
+                        AccountDisplay = "CORP\\netops-oncall",
+                        PrivilegeDisplay = "SSH Shell (ed25519)",
+                        StatusBadge = "SSH AUTH",
+                        Detail = "OpenSSH publickey session from jump bastion",
+                        CallerPid = 3412,
+                        CallerProcessName = "sshd.exe",
+                        CallerProcessPath = @"C:\Windows\System32\OpenSSH\sshd.exe",
+                        AssociatedService = "sshd (OpenSSH SSH Server)"
+                    });
+                }
+
+                if (d <= 3)
+                {
+                    hist.Add(new AccessLedgerEventRow
+                    {
+                        RecordKey = "DEMO:RDP:" + d,
+                        TimestampUtcIso = dayUtc.AddMinutes(42).ToString("o"),
+                        TimestampLocal = day + " 13:45:09",
+                        VectorKind = "RDP",
+                        EventCodeDisplay = "4624 (Type 10)",
+                        SourceIp = "192.0.2.15",
+                        Hostname = "admin-ws.corp.example",
+                        AccountDisplay = "CORP\\secops-admin",
+                        PrivilegeDisplay = "RemoteInteractive Session",
+                        StatusBadge = "AUTHENTICATED",
+                        Detail = "RDP Shortpath TLS + UDP/3389 management session",
+                        CallerPid = 1924,
+                        CallerProcessName = "svchost.exe",
+                        CallerProcessPath = @"C:\Windows\System32\svchost.exe",
+                        AssociatedService = "TermService (Remote Desktop Services)"
+                    });
+                }
+
+                if (d == 4 || d == 1 || d == 0)
+                {
+                    hist.Add(new AccessLedgerEventRow
+                    {
+                        RecordKey = "DEMO:ELEV:" + d,
+                        TimestampUtcIso = dayUtc.AddMinutes(55).ToString("o"),
+                        TimestampLocal = day + " 14:05:22",
+                        VectorKind = "Elevation",
+                        EventCodeDisplay = "4672 (Admin)",
+                        SourceIp = "192.0.2.15",
+                        Hostname = "SECOPS-WORKSTATION",
+                        AccountDisplay = "CORP\\secops-admin",
+                        PrivilegeDisplay = "UAC Admin Split-Token (4672)",
+                        StatusBadge = "ADMIN TOKEN",
+                        Detail = "Special Administrator privileges assigned",
+                        CallerPid = 748,
+                        CallerProcessName = "lsass.exe",
+                        CallerProcessPath = @"C:\Windows\System32\lsass.exe",
+                        AssociatedService = "SamSs / LSA Security Subsystem"
+                    });
+                }
+
+                if (d == 2 || d == 0)
+                {
+                    hist.Add(new AccessLedgerEventRow
+                    {
+                        RecordKey = "DEMO:FAIL:" + d,
+                        TimestampUtcIso = dayUtc.AddMinutes(65).ToString("o"),
+                        TimestampLocal = day + " 14:19:47",
+                        VectorKind = "Failed",
+                        EventCodeDisplay = "4625 (Type 10)",
+                        SourceIp = "203.0.113.77",
+                        Hostname = "untrusted-probe.example",
+                        AccountDisplay = "Administrator",
+                        PrivilegeDisplay = "DENIED — 0xC000006A (Bad Password)",
+                        StatusBadge = "FAILED AUTH",
+                        Detail = "Pre-auth credential probe rejected",
+                        CallerPid = 1924,
+                        CallerProcessName = "svchost.exe",
+                        CallerProcessPath = @"C:\Windows\System32\svchost.exe",
+                        AssociatedService = "TermService (Remote Desktop Services)",
+                        FailureReason = "0xC000006A (Bad Password)"
+                    });
+                }
+            }
+
+            hist.Add(new AccessLedgerEventRow
+            {
+                RecordKey = "DEMO:RUNAS:0",
+                TimestampUtcIso = nowLocal.ToUniversalTime().ToString("o"),
+                TimestampLocal = DateTime.Today.ToString("yyyy-MM-dd") + " 14:21:10",
+                VectorKind = "Elevation",
+                EventCodeDisplay = "4648 (RunAs)",
+                SourceIp = "198.51.100.24",
+                Hostname = "bastion-01.corp.example",
+                AccountDisplay = "CORP\\netops-oncall",
+                PrivilegeDisplay = "RunAs Explicit Creds (4648)",
+                StatusBadge = "ELEVATED",
+                Detail = "Explicit maintenance credential switch"
+            });
+
+            List<AccessLedgerEventRow> live = new List<AccessLedgerEventRow>
+            {
+                new AccessLedgerEventRow
+                {
+                    RecordKey = "DEMO:LIVE:RDP",
+                    TimestampUtcIso = nowLocal.ToUniversalTime().ToString("o"),
+                    TimestampLocal = DateTime.Today.ToString("yyyy-MM-dd") + " 14:25:00",
+                    VectorKind = "RDP",
+                    EventCodeDisplay = "WTS Session 2 (UDP/3389)",
+                    SourceIp = "192.0.2.15",
+                    Hostname = "admin-ws.corp.example",
+                    AccountDisplay = "CORP\\secops-admin",
+                    PrivilegeDisplay = "UAC Admin Split-Token (Live)",
+                    StatusBadge = "● LIVE",
+                    Detail = "Active RDP Shortpath administrative session",
+                    IsLive = true,
+                    CallerPid = 1924,
+                    CallerProcessName = "svchost.exe",
+                    CallerProcessPath = @"C:\Windows\System32\svchost.exe",
+                    AssociatedService = "TermService (Remote Desktop Services)"
+                },
+                new AccessLedgerEventRow
+                {
+                    RecordKey = "DEMO:LIVE:SSH",
+                    TimestampUtcIso = nowLocal.ToUniversalTime().ToString("o"),
+                    TimestampLocal = DateTime.Today.ToString("yyyy-MM-dd") + " 14:25:00",
+                    VectorKind = "SSH",
+                    EventCodeDisplay = "SSH (TCP/22)",
+                    SourceIp = "198.51.100.24",
+                    Hostname = "bastion-01.corp.example",
+                    AccountDisplay = "CORP\\netops-oncall",
+                    PrivilegeDisplay = "Active Socket Session",
+                    StatusBadge = "● LIVE",
+                    Detail = "Active OpenSSH encrypted bastion shell",
+                    IsLive = true,
+                    CallerPid = 3412,
+                    CallerProcessName = "sshd.exe",
+                    CallerProcessPath = @"C:\Windows\System32\OpenSSH\sshd.exe",
+                    AssociatedService = "sshd (OpenSSH SSH Server)"
+                }
+            };
+
+            return AccessTopologyEngine.BuildReportFromEvents(
+                hist,
+                live,
+                DateTime.Today.AddDays(-6),
+                nowLocal,
+                "7d",
+                "SECOPS-HOST01",
+                true);
+        }
+
+        private static SoftwareLogsOverviewReport BuildSampleSoftwareLogsReport()
+        {
+            string today = DateTime.Today.ToString("yyyy-MM-dd");
+            SoftwareLogsOverviewReport rep = new SoftwareLogsOverviewReport
+            {
+                Policy = new SoftwareLogPolicyConfig
+                {
+                    MaxSizeMb = 50,
+                    RetentionDays = 90,
+                    MaxRotations = 14,
+                    CompressArchives = true,
+                    WriteJsonlMirror = false,
+                    SuppressLoopbackNoise = true
+                },
+                TotalActiveBytes = 4820416,
+                TotalArchiveBytes = 1924096,
+                TotalArchivesCount = 9,
+                TotalFootprintSummary = "Active: 4.60 MB (7 streams) · Archives: 1.83 MB (9 .gz)",
+                SelectedFileName = "blocked-alerts.log",
+                SelectedTitle = "Blocked Firewall Alerts"
+            };
+
+            rep.Streams.Add(new SoftwareLogStreamInfo
+            {
+                FileName = "winsecurepc-app.log",
+                Title = "Service & Policy Audit",
+                Description = "Kernel WFP transactions, Admin authentication & policy changes",
+                ActiveBytes = 148992,
+                ActiveSizeText = "145.5 KB",
+                ArchiveCount = 1,
+                ArchiveBytes = 38912,
+                ArchiveSummaryText = "1 .gz (38.0 KB)",
+                UpdatedLocalText = today + " 14:25:01"
+            });
+            rep.Streams.Add(new SoftwareLogStreamInfo
+            {
+                FileName = "blocked-alerts.log",
+                Title = "Blocked Firewall Alerts",
+                Description = "Kernel WFP geo-block, TLD & Quick Block enforcement drops",
+                ActiveBytes = 612352,
+                ActiveSizeText = "598.0 KB",
+                ArchiveCount = 2,
+                ArchiveBytes = 245760,
+                ArchiveSummaryText = "2 .gz (240.0 KB)",
+                UpdatedLocalText = today + " 14:24:54"
+            });
+            rep.Streams.Add(new SoftwareLogStreamInfo
+            {
+                FileName = "non-us-traffic.log",
+                Title = "Non-US & International Flows",
+                Description = "Allowed & monitored non-US / FVEY international socket telemetry",
+                ActiveBytes = 428032,
+                ActiveSizeText = "418.0 KB",
+                ArchiveCount = 1,
+                ArchiveBytes = 118784,
+                ArchiveSummaryText = "1 .gz (116.0 KB)",
+                UpdatedLocalText = today + " 14:23:18"
+            });
+            rep.Streams.Add(new SoftwareLogStreamInfo
+            {
+                FileName = "outbound-internet.log",
+                Title = "Outbound Internet Telemetry",
+                Description = "Categorized external WAN TCP/UDP sessions & TLS X.509 badges",
+                ActiveBytes = 1392640,
+                ActiveSizeText = "1.33 MB",
+                ArchiveCount = 2,
+                ArchiveBytes = 589824,
+                ArchiveSummaryText = "2 .gz (576.0 KB)",
+                UpdatedLocalText = today + " 14:25:03"
+            });
+            rep.Streams.Add(new SoftwareLogStreamInfo
+            {
+                FileName = "private-lan.log",
+                Title = "Private LAN & Virtual Switches",
+                Description = "RFC1918 physical LAN, Hyper-V / WSL2 & VPN tunnel peers (loopback muted)",
+                ActiveBytes = 284672,
+                ActiveSizeText = "278.0 KB",
+                ArchiveCount = 1,
+                ArchiveBytes = 79872,
+                ArchiveSummaryText = "1 .gz (78.0 KB)",
+                UpdatedLocalText = today + " 14:22:40"
+            });
+            rep.Streams.Add(new SoftwareLogStreamInfo
+            {
+                FileName = "connections.log",
+                Title = "Unified Master Flow Ledger",
+                Description = "Indexed JSON-lines master history scanned by Blue Team Log Scanner",
+                ActiveBytes = 1712128,
+                ActiveSizeText = "1.63 MB",
+                ArchiveCount = 2,
+                ArchiveBytes = 850944,
+                ArchiveSummaryText = "2 .gz (831.0 KB)",
+                UpdatedLocalText = today + " 14:25:03"
+            });
+            rep.Streams.Add(new SoftwareLogStreamInfo
+            {
+                FileName = "access-audit.log",
+                Title = "Host Access & Elevation Audit",
+                Description = "Correlated RDP (3389), OpenSSH (22), Console & UAC 4672/4648 events",
+                ActiveBytes = 241600,
+                ActiveSizeText = "235.9 KB",
+                ArchiveCount = 0,
+                ArchiveBytes = 0,
+                ArchiveSummaryText = "0 archives",
+                UpdatedLocalText = today + " 14:25:00"
+            });
+
+            rep.TailLines.Add(today + " 14:18:09.114 [WFP-DROP] dir=OUT proto=TCP proc=chrome.exe(9840) src=192.0.2.25:54118 dst=198.51.100.63:443 domain=rtb-pixel.example.ru cc=RU rule=\"Disallowed TLD (.ru)\"");
+            rep.TailLines.Add(today + " 14:19:02.441 [WFP-DROP] dir=IN  proto=TCP proc=System(4) src=203.0.113.77:48912 dst=192.0.2.25:3389 domain=untrusted-probe.example cc=CN rule=\"Kernel WFP Geo-Block (CN)\"");
+            rep.TailLines.Add(today + " 14:20:15.802 [WFP-DROP] dir=OUT proto=TCP proc=msedge.exe(6120) src=192.0.2.25:54209 dst=198.51.100.91:443 domain=cdn-tracker.example.cn cc=CN rule=\"Kernel WFP Geo-Block (CN)\"");
+            rep.TailLines.Add(today + " 14:21:38.019 [QUICK-BLK] dir=OUT proto=TCP proc=powershell.exe(7740) src=192.0.2.25:54301 dst=203.0.113.42:443 domain=c2-staging.example.org cc=IR rule=\"Operator Quick Block (203.0.113.0/24)\"");
+            rep.TailLines.Add(today + " 14:22:49.553 [WFP-DROP] dir=IN  proto=UDP proc=System(4) src=198.51.100.180:51924 dst=192.0.2.25:445 domain=— cc=RU rule=\"Kernel WFP Geo-Block (RU)\"");
+            rep.TailLines.Add(today + " 14:23:57.930 [WFP-DROP] dir=OUT proto=TCP proc=curl.exe(8312) src=192.0.2.25:54410 dst=203.0.113.199:8443 domain=telemetry-ingest.example.ir cc=IR rule=\"Disallowed TLD (.ir)\"");
+            rep.TailLines.Add(today + " 14:24:54.217 [LOG-GUARD] stream=blocked-alerts.log buffered_handle=OPEN share=ReadWrite loopback_noise=SUPPRESSED max_mb=50 retention_days=90 gzip=ON");
+            return rep;
         }
 
         private static ProcessForensicReport BuildSampleForensicReport()
@@ -845,6 +1245,26 @@ namespace WinSecurePC.Widget
                 Note = "Windows Update Temporary Check",
                 ExpiresUtcIso = DateTime.UtcNow.AddMinutes(14).ToString("o")
             });
+            pol.IgnoredRules.Add(new IgnoreRuleEntry
+            {
+                Id = "ig01edge",
+                Scope = "Process+Target",
+                ProcessName = "msedge.exe",
+                TargetValue = "browser-telemetry.example.com",
+                CreatedLocal = DateTime.Now.ToString("yyyy-MM-dd 16:40:12"),
+                SuppressedCount = 24,
+                Note = "Muted process+target UI noise (WFP + audit log active)"
+            });
+            pol.IgnoredRules.Add(new IgnoreRuleEntry
+            {
+                Id = "ig02sys0",
+                Scope = "Domain",
+                ProcessName = "*",
+                TargetValue = "cdn-ping.example.net",
+                CreatedLocal = DateTime.Now.ToString("yyyy-MM-dd 17:12:05"),
+                SuppressedCount = 11,
+                Note = "Kernel/System socket fallback -> Domain mute"
+            });
 
             TelemetrySnapshot s = new TelemetrySnapshot
             {
@@ -904,6 +1324,45 @@ namespace WinSecurePC.Widget
                 new FirewallEventRecord { Sequence = 49, TimestampLocal = "17:37:47", Direction = "IN", Protocol = "TCP", SourceEndpoint = "5.160.247.18:49812", DestinationEndpoint = "192.0.2.25:445", RemoteIp = "5.160.247.18", RemotePort = 445, Domain = "—", CertStatus = "N/A", TlsCertBadge = "Blocked (Skipped)", CountryCode = "IR", CountryName = "Iran", RegionBadge = "IR", ProcessId = 4, ProcessDisplay = "NT Kernel & System", SignatureBadge = "System", InterfaceName = "Ethernet", FirewallProfile = "Public", Action = "BLOCKED", Reason = "WFP GeoIP Block (IR)", IsOutboundBlock = false, ShowBlockButton = false, ShowAllowButton = true },
                 new FirewallEventRecord { Sequence = 48, TimestampLocal = "17:37:39", Direction = "OUT", Protocol = "TCP", SourceEndpoint = "192.0.2.25:54270", DestinationEndpoint = "203.0.113.19:8443", RemoteIp = "203.0.113.19", RemotePort = 8443, Domain = "ad-sync.example.org", CertStatus = "N/A", TlsCertBadge = "Blocked (Skipped)", CountryCode = "US", CountryName = "United States", RegionBadge = "FVEY", ProcessId = 8824, ProcessDisplay = "device-sync.exe", SignatureBadge = "Unsigned", InterfaceName = "Ethernet", FirewallProfile = "Private", Action = "BLOCKED", Reason = "Quick Block CIDR (203.0.113.0/24)", IsOutboundBlock = true, ShowBlockButton = false, ShowAllowButton = true },
                 new FirewallEventRecord { Sequence = 47, TimestampLocal = "17:37:22", Direction = "IN", Protocol = "TCP", SourceEndpoint = "175.45.176.14:60211", DestinationEndpoint = "192.0.2.25:22", RemoteIp = "175.45.176.14", RemotePort = 22, Domain = "—", CertStatus = "N/A", TlsCertBadge = "Blocked (Skipped)", CountryCode = "KP", CountryName = "North Korea", RegionBadge = "APAC", ProcessId = 4, ProcessDisplay = "NT Kernel & System", SignatureBadge = "System", InterfaceName = "Ethernet", FirewallProfile = "Public", Action = "BLOCKED", Reason = "WFP GeoIP Block (KP · APAC)", IsOutboundBlock = false, ShowBlockButton = false, ShowAllowButton = true }
+            };
+
+            s.ActiveLanPeers = new List<LanPeerRecord>
+            {
+                new LanPeerRecord { PeerIp = "192.0.2.15", MacAddress = "00:53:00:1A:42:10", ScopeBadge = "LAN", InterfaceName = "Ethernet", FirewallProfile = "Private", NeighborState = "ACTIVE SESSION", ActiveServices = "RDP (3389), UDP/3389", Direction = "IN", ProcessSummary = "svchost.exe [TermService]" },
+                new LanPeerRecord { PeerIp = "192.0.2.1", MacAddress = "00:53:00:00:01:FE", ScopeBadge = "LAN", InterfaceName = "Ethernet", FirewallProfile = "Private", NeighborState = "GATEWAY", ActiveServices = "Default Gateway", Direction = "—", ProcessSummary = "—" },
+                new LanPeerRecord { PeerIp = "198.51.100.12", MacAddress = "00:53:00:7C:88:04", ScopeBadge = "CONTAINER / VM", InterfaceName = "vEthernet (WSL)", FirewallProfile = "Private", NeighborState = "PERMANENT", ActiveServices = "ARP Neighbor", Direction = "—", ProcessSummary = "—" }
+            };
+            s.IgnoredActiveConnectionsCount = 1;
+            s.IgnoredBlockedEventsCount = 2;
+
+            s.PqcStatus = new PqcVaultStatusInfo
+            {
+                PqcTier = "CNSA-2.0-FULL-DUAL",
+                Cnsa20Compliant = true,
+                VaultVerified = true,
+                KemAlgorithm = "ML-KEM-1024 + DPAPI-HKDF-SHA512",
+                PrimarySignatureAlgorithm = "ML-DSA-87",
+                SecondarySignatureAlgorithm = "SLH-DSA-SHA2-256f",
+                SymmetricCipher = "AES-256-CBC + HMAC-SHA512",
+                OpenSslVersion = "OpenSSL 3.5+ (FIPS 203/204/205)",
+                DekFingerprintShort = "a7f391c08e4b2d61",
+                LatestChainHashShort = "e914bc702a58f31d…",
+                CheckpointsCount = 18,
+                SealedArtifactsCount = 3,
+                SelfHealRecoveriesCount = 0,
+                LastCheckpointLocal = today + " 17:36:12",
+                StatusLine = "CNSA-2.0-FULL-DUAL · FIPS 203/204/205 Active (Key a7f391c08e…)"
+            };
+            s.AboutMeta = new AboutSystemMetaInfo
+            {
+                LogsSizeFormatted = "5.84 MiB",
+                LogsDetailText = "7 streams · 8 .gz archives",
+                InstallDateShort = "Oct 19, 2026",
+                InstallDateDetail = "2026-10-19 09:15 Local",
+                LastUpdateShort = DateTime.Now.ToString("MMM dd, yyyy", System.Globalization.CultureInfo.InvariantCulture),
+                LastUpdateDetail = "v" + AppConstants.Version + " · " + today + " 17:35",
+                HostOsDisplay = "Windows 11 Enterprise (x64)",
+                HostBuildDetail = "Build 26100 · WFP Active (8,002 spans)"
             };
 
             return s;

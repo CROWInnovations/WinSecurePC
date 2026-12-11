@@ -6,15 +6,18 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace WinSecurePC.Core
 {
     public sealed class AdapterEndpointMeta
     {
+        public int InterfaceIndex { get; set; }
         public string AdapterId { get; set; }
         public string AdapterName { get; set; }
         public string Description { get; set; }
+        public string AdapterCategory { get; set; } // "LAN", "CONTAINER / VM", "VPN"
         public string LinkSpeedLabel { get; set; }
         public string LocalIp { get; set; }
         public string FirewallProfile { get; set; } // Domain, Private, Public
@@ -22,8 +25,9 @@ namespace WinSecurePC.Core
 
         public string BuildTooltip()
         {
-            return string.Format("Interface: {0} ({1})  |  Firewall Profile: {2} ({3})",
+            return string.Format("Interface: {0} [{1}] ({2})  |  Firewall Profile: {3} ({4})",
                 string.IsNullOrEmpty(AdapterName) ? "System NIC" : AdapterName,
+                string.IsNullOrEmpty(AdapterCategory) ? "LAN" : AdapterCategory,
                 string.IsNullOrEmpty(LinkSpeedLabel) ? "Active" : LinkSpeedLabel,
                 string.IsNullOrEmpty(FirewallProfile) ? "Active" : FirewallProfile,
                 FirewallEnabledForProfile ? "ON" : "OFF");
@@ -54,6 +58,20 @@ namespace WinSecurePC.Core
     /// </summary>
     public sealed class NetworkProfileInspector
     {
+        [DllImport("iphlpapi.dll", ExactSpelling = true)]
+        private static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_IPNETROW
+        {
+            public int dwIndex;
+            public int dwPhysAddrLen;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public byte[] bPhysAddr;
+            public uint dwAddr;
+            public int dwType; // 1=Other, 2=Invalid, 3=Dynamic (Reachable), 4=Static (Permanent)
+        }
+
         private readonly object _lock = new object();
         private readonly Stopwatch _throughputWatch = Stopwatch.StartNew();
 
@@ -74,9 +92,14 @@ namespace WinSecurePC.Core
         private string _fwProfilesSummary = "All Profiles ON";
 
         private Dictionary<string, AdapterEndpointMeta> _ipToAdapter = new Dictionary<string, AdapterEndpointMeta>(StringComparer.OrdinalIgnoreCase);
+        private Dictionary<int, AdapterEndpointMeta> _ifIndexToAdapter = new Dictionary<int, AdapterEndpointMeta>();
+        private HashSet<string> _protectedHostAndGatewayIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private DateTime _lastNeighborRefreshUtc = DateTime.MinValue;
+        private List<LanPeerRecord> _cachedArpNeighbors = new List<LanPeerRecord>();
         private AdapterEndpointMeta _primaryMeta = new AdapterEndpointMeta
         {
             AdapterName = "Active NIC",
+            AdapterCategory = "LAN",
             LinkSpeedLabel = "—",
             FirewallProfile = "Public",
             FirewallEnabledForProfile = true
@@ -118,6 +141,221 @@ namespace WinSecurePC.Core
             }
         }
 
+        public List<string> GetProtectedLocalAndGatewayIps()
+        {
+            lock (_lock)
+            {
+                return new List<string>(_protectedHostAndGatewayIps);
+            }
+        }
+
+        public static string ClassifyAdapterCategory(NetworkInterfaceType nicType, string descPlusName, bool isVpn)
+        {
+            if (isVpn) return "VPN";
+            string s = descPlusName ?? "";
+            if (s.IndexOf("Docker", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("WSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("Hyper-V", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("Container", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "CONTAINER / VM";
+            }
+            return "LAN";
+        }
+
+        public List<LanPeerRecord> GetActiveLanAndContainerPeers(List<ConnectionRecord> activeConnections)
+        {
+            DateTime nowUtc = DateTime.UtcNow;
+            List<LanPeerRecord> baseNeighbors;
+            lock (_lock)
+            {
+                if ((nowUtc - _lastNeighborRefreshUtc).TotalSeconds >= 2.5)
+                {
+                    _lastNeighborRefreshUtc = nowUtc;
+                    _cachedArpNeighbors = SampleArpNeighborPeersLocked();
+                }
+                baseNeighbors = new List<LanPeerRecord>(_cachedArpNeighbors.Count);
+                for (int i = 0; i < _cachedArpNeighbors.Count; i++)
+                {
+                    LanPeerRecord n = _cachedArpNeighbors[i];
+                    baseNeighbors.Add(new LanPeerRecord
+                    {
+                        PeerIp = n.PeerIp,
+                        MacAddress = n.MacAddress,
+                        ScopeBadge = n.ScopeBadge,
+                        InterfaceName = n.InterfaceName,
+                        FirewallProfile = n.FirewallProfile,
+                        NeighborState = n.NeighborState,
+                        ActiveServices = n.ActiveServices,
+                        Direction = n.Direction,
+                        ProcessSummary = n.ProcessSummary
+                    });
+                }
+            }
+
+            Dictionary<string, LanPeerRecord> byIp = new Dictionary<string, LanPeerRecord>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < baseNeighbors.Count; i++)
+            {
+                LanPeerRecord p = baseNeighbors[i];
+                if (!string.IsNullOrEmpty(p.PeerIp) && !byIp.ContainsKey(p.PeerIp))
+                {
+                    byIp[p.PeerIp] = p;
+                }
+            }
+
+            if (activeConnections != null)
+            {
+                for (int i = 0; i < activeConnections.Count; i++)
+                {
+                    ConnectionRecord c = activeConnections[i];
+                    if (c == null || !string.Equals(c.CountryCode, "LAN", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.IsNullOrEmpty(c.RemoteIp)) continue;
+                    string cleanPeer = StripScopeId(c.RemoteIp);
+                    if (string.IsNullOrEmpty(cleanPeer)) continue;
+
+                    LanPeerRecord existing;
+                    string svc = !string.IsNullOrEmpty(c.ServiceLabel) ? c.ServiceLabel : c.Protocol;
+                    string cat = !string.IsNullOrEmpty(c.AdapterCategory) ? c.AdapterCategory : "LAN";
+                    if (!byIp.TryGetValue(cleanPeer, out existing))
+                    {
+                        existing = new LanPeerRecord
+                        {
+                            PeerIp = cleanPeer,
+                            MacAddress = "—",
+                            ScopeBadge = cat,
+                            InterfaceName = !string.IsNullOrEmpty(c.InterfaceName) ? c.InterfaceName : "Local NIC",
+                            FirewallProfile = !string.IsNullOrEmpty(c.FirewallProfile) ? c.FirewallProfile : "Private",
+                            NeighborState = "ACTIVE SESSION",
+                            ActiveServices = svc,
+                            Direction = c.Direction ?? "OUT",
+                            ProcessSummary = c.ProcessDisplay ?? "—"
+                        };
+                        byIp[cleanPeer] = existing;
+                        baseNeighbors.Insert(0, existing);
+                    }
+                    else
+                    {
+                        existing.NeighborState = "ACTIVE SESSION";
+                        existing.Direction = string.Equals(c.Direction, "IN", StringComparison.OrdinalIgnoreCase) ? "IN" : (existing.Direction == "IN" ? "IN" : (c.Direction ?? "OUT"));
+                        if (!string.IsNullOrEmpty(c.AdapterCategory)) existing.ScopeBadge = c.AdapterCategory;
+                        if (existing.ActiveServices == "ARP Neighbor" || string.IsNullOrEmpty(existing.ActiveServices))
+                        {
+                            existing.ActiveServices = svc;
+                        }
+                        else if (existing.ActiveServices.IndexOf(svc, StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            existing.ActiveServices = existing.ActiveServices + ", " + svc;
+                        }
+                        if (string.IsNullOrEmpty(existing.ProcessSummary) || existing.ProcessSummary == "—")
+                        {
+                            existing.ProcessSummary = c.ProcessDisplay ?? "—";
+                        }
+                        else if (!string.IsNullOrEmpty(c.ProcessDisplay) && existing.ProcessSummary.IndexOf(c.ProcessDisplay, StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            existing.ProcessSummary = existing.ProcessSummary + ", " + c.ProcessDisplay;
+                        }
+                    }
+                }
+            }
+
+            baseNeighbors.Sort(delegate(LanPeerRecord a, LanPeerRecord b)
+            {
+                int sa = a.NeighborState == "ACTIVE SESSION" ? 0 : (a.NeighborState == "GATEWAY" ? 1 : 2);
+                int sb = b.NeighborState == "ACTIVE SESSION" ? 0 : (b.NeighborState == "GATEWAY" ? 1 : 2);
+                if (sa != sb) return sa.CompareTo(sb);
+                int ca = a.ScopeBadge == "LAN" ? 0 : 1;
+                int cb = b.ScopeBadge == "LAN" ? 0 : 1;
+                if (ca != cb) return ca.CompareTo(cb);
+                return string.Compare(a.PeerIp, b.PeerIp, StringComparison.OrdinalIgnoreCase);
+            });
+
+            return baseNeighbors;
+        }
+
+        private List<LanPeerRecord> SampleArpNeighborPeersLocked()
+        {
+            List<LanPeerRecord> list = new List<LanPeerRecord>();
+            int size = 0;
+            GetIpNetTable(IntPtr.Zero, ref size, false);
+            if (size <= 0) return list;
+
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (GetIpNetTable(buf, ref size, false) != 0) return list;
+                int count = Marshal.ReadInt32(buf);
+                IntPtr rowPtr = IntPtr.Add(buf, 4);
+                int rowSize = Marshal.SizeOf(typeof(MIB_IPNETROW));
+
+                for (int i = 0; i < count; i++)
+                {
+                    MIB_IPNETROW row = (MIB_IPNETROW)Marshal.PtrToStructure(rowPtr, typeof(MIB_IPNETROW));
+                    rowPtr = IntPtr.Add(rowPtr, rowSize);
+
+                    // Only Dynamic (3 = Reachable) or Static (4 = Permanent)
+                    if (row.dwType != 3 && row.dwType != 4) continue;
+
+                    byte[] ipBytes = BitConverter.GetBytes(row.dwAddr);
+                    if (ipBytes[0] == 127 || ipBytes[0] >= 224 || ipBytes[3] == 255 || ipBytes[3] == 0) continue;
+
+                    IPAddress ipObj = new IPAddress(ipBytes);
+                    uint hostVal = GeoIpDatabase.Ipv4ToUint(ipObj);
+                    if (!GeoIpDatabase.IsPrivateOrLoopbackV4(hostVal)) continue;
+
+                    string ipStr = ipObj.ToString();
+                    AdapterEndpointMeta nicMeta;
+                    if (!_ifIndexToAdapter.TryGetValue(row.dwIndex, out nicMeta))
+                    {
+                        nicMeta = _primaryMeta;
+                    }
+
+                    // Skip host's own local NIC IP if present in table, unless it is the gateway
+                    if (string.Equals(nicMeta.LocalIp, ipStr, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string mac = "—";
+                    if (row.bPhysAddr != null && row.dwPhysAddrLen >= 6)
+                    {
+                        bool allFf = true;
+                        bool allZero = true;
+                        for (int m = 0; m < 6; m++)
+                        {
+                            if (row.bPhysAddr[m] != 0xFF) allFf = false;
+                            if (row.bPhysAddr[m] != 0x00) allZero = false;
+                        }
+                        if (allFf || allZero) continue;
+                        mac = string.Format("{0:X2}:{1:X2}:{2:X2}:{3:X2}:{4:X2}:{5:X2}",
+                            row.bPhysAddr[0], row.bPhysAddr[1], row.bPhysAddr[2],
+                            row.bPhysAddr[3], row.bPhysAddr[4], row.bPhysAddr[5]);
+                    }
+
+                    bool isGw = _protectedHostAndGatewayIps.Contains(ipStr);
+                    list.Add(new LanPeerRecord
+                    {
+                        PeerIp = ipStr,
+                        MacAddress = mac,
+                        ScopeBadge = !string.IsNullOrEmpty(nicMeta.AdapterCategory) ? nicMeta.AdapterCategory : "LAN",
+                        InterfaceName = nicMeta.AdapterName ?? "NIC",
+                        FirewallProfile = nicMeta.FirewallProfile ?? "Private",
+                        NeighborState = isGw ? "GATEWAY" : (row.dwType == 3 ? "REACHABLE" : "PERMANENT"),
+                        ActiveServices = isGw ? "Default Gateway" : "ARP Neighbor",
+                        Direction = "—",
+                        ProcessSummary = "—"
+                    });
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+            return list;
+        }
+
         public void SampleNow()
         {
             DateTime nowUtc = DateTime.UtcNow;
@@ -130,6 +368,8 @@ namespace WinSecurePC.Core
             {
                 NetworkInterface[] allNics = NetworkInterface.GetAllNetworkInterfaces();
                 Dictionary<string, AdapterEndpointMeta> nextIpMap = new Dictionary<string, AdapterEndpointMeta>(StringComparer.OrdinalIgnoreCase);
+                Dictionary<int, AdapterEndpointMeta> nextIfMap = new Dictionary<int, AdapterEndpointMeta>();
+                HashSet<string> nextProtectedIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 NetworkInterface chosenPrimary = null;
                 int bestScore = -1;
@@ -158,12 +398,14 @@ namespace WinSecurePC.Core
                         vpnName = nic.Name;
                     }
 
-                    bool isVirtualSwitch = descPlusName.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    bool isVirtualSwitch = descPlusName.IndexOf("Docker", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                           descPlusName.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                            descPlusName.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                            descPlusName.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                            descPlusName.IndexOf("Hyper-V", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                            descPlusName.IndexOf("WSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                            descPlusName.IndexOf("Loopback", StringComparison.OrdinalIgnoreCase) >= 0;
+                    string adapterCat = ClassifyAdapterCategory(nic.NetworkInterfaceType, descPlusName, isVpn);
 
                     IPInterfaceProperties ipProps = null;
                     try { ipProps = nic.GetIPProperties(); } catch { }
@@ -187,7 +429,8 @@ namespace WinSecurePC.Core
                             if (gwAddr != null && !gwAddr.Equals(IPAddress.Any) && !gwAddr.Equals(IPAddress.IPv6Any))
                             {
                                 hasRealGateway = true;
-                                break;
+                                string gwStr = StripScopeId(GeoIpDatabase.UnwrapIpv4Mapped(gwAddr).ToString());
+                                if (!string.IsNullOrEmpty(gwStr)) nextProtectedIps.Add(gwStr);
                             }
                         }
                     }
@@ -213,14 +456,17 @@ namespace WinSecurePC.Core
 
                     AdapterEndpointMeta meta = new AdapterEndpointMeta
                     {
+                        InterfaceIndex = ifIdx,
                         AdapterId = nic.Id,
                         AdapterName = nic.Name ?? "NIC",
                         Description = nic.Description ?? "",
+                        AdapterCategory = adapterCat,
                         LinkSpeedLabel = speedLbl,
                         LocalIp = primaryV4,
                         FirewallProfile = profileName,
                         FirewallEnabledForProfile = profileFwOn
                     };
+                    if (ifIdx >= 0) nextIfMap[ifIdx] = meta;
 
                     if (unicasts != null)
                     {
@@ -228,10 +474,11 @@ namespace WinSecurePC.Core
                         {
                             IPAddress uAddr = unicasts[u].Address;
                             if (uAddr == null) continue;
-                            string key = StripScopeId(uAddr.ToString());
+                            string key = StripScopeId(GeoIpDatabase.UnwrapIpv4Mapped(uAddr).ToString());
                             if (!string.IsNullOrEmpty(key))
                             {
                                 nextIpMap[key] = meta;
+                                nextProtectedIps.Add(key);
                             }
                         }
                     }
@@ -276,11 +523,20 @@ namespace WinSecurePC.Core
                         }
                     }
 
+                    string cDesc = (chosenPrimary.Description ?? "") + " " + (chosenPrimary.Name ?? "");
+                    bool cIsVpn = chosenPrimary.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                                  chosenPrimary.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
+                                  cDesc.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  cDesc.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  cDesc.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  cDesc.IndexOf("OpenVPN", StringComparison.OrdinalIgnoreCase) >= 0;
                     chosenMeta = new AdapterEndpointMeta
                     {
+                        InterfaceIndex = cIdx,
                         AdapterId = chosenPrimary.Id,
                         AdapterName = chosenPrimary.Name ?? "NIC",
                         Description = chosenPrimary.Description ?? "",
+                        AdapterCategory = ClassifyAdapterCategory(chosenPrimary.NetworkInterfaceType, cDesc, cIsVpn),
                         LinkSpeedLabel = FormatLinkSpeed(chosenPrimary.Speed),
                         LocalIp = cIp,
                         FirewallProfile = cProf,
@@ -346,6 +602,8 @@ namespace WinSecurePC.Core
                 lock (_lock)
                 {
                     _ipToAdapter = nextIpMap;
+                    _ifIndexToAdapter = nextIfMap;
+                    _protectedHostAndGatewayIps = nextProtectedIps;
                     _primaryMeta = chosenMeta;
                     _latestSummary = summary;
                 }

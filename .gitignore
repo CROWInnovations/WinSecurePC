@@ -1,12 +1,32 @@
-# Local runtime logs, live policies, DNS cache, API keys & layout state
+# Local runtime logs, compressed log archives, live policies, DNS cache, API keys & layout state
 logs/
 *.jsonl
+*.jsonl.gz
 *.csv
+*.csv.gz
+*.log.gz
 data/policy.json
+data/policy.json.bak
+data/*.pqc.json
+data/*.pqc.json.bak
+data/keys/
+data/access-cursors.json
+data/access-flow-layout.json
+data/log-policy.json
 data/dns-history.json
 data/forensics-layout.json
 data/raw/
 vt-config.json
+UPGRADE_PLAN.md
+
+# Cryptographic key/cert material (never commit local vault secrets)
+*.key
+*.pem
+*.pfx
+*.p12
+*.dpapi
+*.jks
+*.keystore
 
 # Staged/backup build artifacts & editor temp files
 bin/*.old

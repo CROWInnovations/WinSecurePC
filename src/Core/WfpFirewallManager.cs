@@ -191,12 +191,15 @@ namespace WinSecurePC.Core
         private string _statusDetail = "Initializing";
         private int _v4RangesInstalled;
         private int _v6RangesInstalled;
+        private int _localSymmetricPermitsInstalled;
+        private volatile int _dynamicDomainIpsCount;
 
         public bool IsKernelActive { get { return _kernelActive; } }
         public string StatusDetail { get { return _statusDetail; } }
         public int Ipv4RangesInstalled { get { return _v4RangesInstalled; } }
         public int Ipv6RangesInstalled { get { return _v6RangesInstalled; } }
-        public int DynamicDomainIpsBlocked { get { lock (_sync) { return _dynamicDomainV4.Count; } } }
+        public int LocalSymmetricPermitsInstalled { get { return _localSymmetricPermitsInstalled; } }
+        public int DynamicDomainIpsBlocked { get { return _dynamicDomainIpsCount; } }
 
         public bool InitializeEngine()
         {
@@ -392,7 +395,9 @@ namespace WinSecurePC.Core
                 {
 
                     // 0. Highest-weight Explicit Operator Blocklist filters (weight 16): per-connection / IP / CIDR / IP-range / process blocks
+                    // Anti-lockout guard: skip any legacy or malformed entries broader than /16 (IPv4) or /48 (IPv6) or overlapping loopback.
                     DateTime nowUtc = DateTime.UtcNow;
+                    int skippedUnsafeBlocks = 0;
                     if (policy.Blocklist != null)
                     {
                         for (int i = 0; i < policy.Blocklist.Count; i++)
@@ -407,16 +412,27 @@ namespace WinSecurePC.Core
                                 byte[] lo6, hi6;
                                 if (NetworkRuleMatcher.TryParseIpv4Span(be.Kind, be.Value, out lo4, out hi4))
                                 {
-                                    if (!(lo4 <= 0x7FFFFFFFu && hi4 >= 0x7F000000u))
+                                    if (NetworkRuleMatcher.IsSafeOperatorBlockSpanV4(lo4, hi4))
                                     {
                                         AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, lo4, hi4, FWP_ACTION_BLOCK, 16, filterNamePtr);
                                         AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, lo4, hi4, FWP_ACTION_BLOCK, 16, filterNamePtr);
                                     }
+                                    else
+                                    {
+                                        skippedUnsafeBlocks++;
+                                    }
                                 }
                                 else if (NetworkRuleMatcher.TryParseIpv6Span(be.Kind, be.Value, out lo6, out hi6))
                                 {
-                                    AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, lo6, hi6, FWP_ACTION_BLOCK, 16, filterNamePtr);
-                                    AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, lo6, hi6, FWP_ACTION_BLOCK, 16, filterNamePtr);
+                                    if (NetworkRuleMatcher.IsSafeOperatorBlockSpanV6(lo6, hi6))
+                                    {
+                                        AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, lo6, hi6, FWP_ACTION_BLOCK, 16, filterNamePtr);
+                                        AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, lo6, hi6, FWP_ACTION_BLOCK, 16, filterNamePtr);
+                                    }
+                                    else
+                                    {
+                                        skippedUnsafeBlocks++;
+                                    }
                                 }
                             }
                             else if (string.Equals(be.Kind, "Process", StringComparison.OrdinalIgnoreCase))
@@ -426,11 +442,8 @@ namespace WinSecurePC.Core
                         }
                     }
 
-                    // 1. High-weight Operator Allowlist filters (weight 15) + Local/Private ranges (weight 14)
-                    AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, 0x0A000000u, 0x0AFFFFFFu, FWP_ACTION_PERMIT, 14, permitNamePtr); // 10.0.0.0/8
-                    AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, 0xAC100000u, 0xAC1FFFFFu, FWP_ACTION_PERMIT, 14, permitNamePtr); // 172.16.0.0/12
-                    AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, 0xC0A80000u, 0xC0A8FFFFu, FWP_ACTION_PERMIT, 14, permitNamePtr); // 192.168.0.0/16
-                    AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, 0x7F000000u, 0x7FFFFFFFu, FWP_ACTION_PERMIT, 15, permitNamePtr); // 127.0.0.0/8
+                    // 1. Symmetric Outbound (CONNECT) + Inbound (RECV_ACCEPT) Local, Link-Local, Tailscale/CGNAT & IPv6 Local WFP Permits (weights 14..15)
+                    int localPermits = InstallBuiltinSymmetricLocalPermits(permitNamePtr);
 
                     if (policy.Allowlist != null)
                     {
@@ -466,6 +479,12 @@ namespace WinSecurePC.Core
                     int installedV4 = 0;
                     for (int i = 0; i < v4Ranges.Count; i++)
                     {
+                        if ((i & 255) == 0 && (_disposed || _pendingPolicy != null))
+                        {
+                            FwpmTransactionAbort0(_engineHandle);
+                            _installedFilterIds.Clear();
+                            return;
+                        }
                         UintRange r = v4Ranges[i];
                         bool ok1 = AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, r.Low, r.High, FWP_ACTION_BLOCK, 10, filterNamePtr);
                         bool ok2 = AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, r.Low, r.High, FWP_ACTION_BLOCK, 10, filterNamePtr);
@@ -483,6 +502,12 @@ namespace WinSecurePC.Core
                     int installedV6 = 0;
                     for (int i = 0; i < v6Ranges.Count; i++)
                     {
+                        if ((i & 255) == 0 && (_disposed || _pendingPolicy != null))
+                        {
+                            FwpmTransactionAbort0(_engineHandle);
+                            _installedFilterIds.Clear();
+                            return;
+                        }
                         UlongRange r6 = v6Ranges[i];
                         bool ok1 = AddIpv6RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, r6.LowHi, r6.HighHi, FWP_ACTION_BLOCK, 10, filterNamePtr);
                         bool ok2 = AddIpv6RangeFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, r6.LowHi, r6.HighHi, FWP_ACTION_BLOCK, 10, filterNamePtr);
@@ -499,7 +524,10 @@ namespace WinSecurePC.Core
 
                     _v4RangesInstalled = installedV4;
                     _v6RangesInstalled = installedV6;
-                    _statusDetail = string.Format("Enforcing ({0:N0} IPv4 + {1:N0} IPv6 supernet spans)", installedV4, installedV6);
+                    _localSymmetricPermitsInstalled = localPermits;
+                    _statusDetail = skippedUnsafeBlocks > 0
+                        ? string.Format("Enforcing ({0:N0} IPv4 + {1:N0} IPv6 spans · {2} unsafe broad block(s) skipped)", installedV4, installedV6, skippedUnsafeBlocks)
+                        : string.Format("Enforcing ({0:N0} IPv4 + {1:N0} IPv6 supernet spans)", installedV4, installedV6);
                 }
                 catch (Exception ex)
                 {
@@ -525,6 +553,7 @@ namespace WinSecurePC.Core
             lock (_sync)
             {
                 if (!_dynamicDomainV4.Add(val)) return false;
+                _dynamicDomainIpsCount = _dynamicDomainV4.Count;
                 if (_kernelActive && _engineHandle != IntPtr.Zero && !policy.IsMonitorOnlyActive(DateTime.UtcNow))
                 {
                     IntPtr namePtr = Marshal.StringToHGlobalUni("WinSecurePC Blocked Domain IP");
@@ -544,6 +573,68 @@ namespace WinSecurePC.Core
                 }
                 return true;
             }
+        }
+
+        public static List<UintRange> GetBuiltinLocalPermitRangesV4()
+        {
+            return new List<UintRange>
+            {
+                new UintRange(0x7F000000u, 0x7FFFFFFFu), // 127.0.0.0/8 Loopback
+                new UintRange(0x0A000000u, 0x0AFFFFFFu), // 10.0.0.0/8 RFC1918
+                new UintRange(0xAC100000u, 0xAC1FFFFFu), // 172.16.0.0/12 RFC1918
+                new UintRange(0xC0A80000u, 0xC0A8FFFFu), // 192.168.0.0/16 RFC1918
+                new UintRange(0xA9FE0000u, 0xA9FEFFFFu), // 169.254.0.0/16 Link-Local APIPA
+                new UintRange(0x64400000u, 0x647FFFFFu)  // 100.64.0.0/10 Tailscale / CGNAT
+            };
+        }
+
+        public static List<string> GetBuiltinLocalPermitCidrsV6()
+        {
+            return new List<string>
+            {
+                "::1/128",
+                "fe80::/10",
+                "fc00::/7"
+            };
+        }
+
+        private int InstallBuiltinSymmetricLocalPermits(IntPtr permitNamePtr)
+        {
+            int count = 0;
+            List<UintRange> v4Locals = GetBuiltinLocalPermitRangesV4();
+            for (int i = 0; i < v4Locals.Count; i++)
+            {
+                UintRange r = v4Locals[i];
+                byte w = (r.Low == 0x7F000000u) ? (byte)15 : (byte)14;
+                if (AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V4, r.Low, r.High, FWP_ACTION_PERMIT, w, permitNamePtr)) count++;
+                if (AddIpv4RangeFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, r.Low, r.High, FWP_ACTION_PERMIT, w, permitNamePtr)) count++;
+            }
+
+            // ::1/128 IPv6 Loopback (weight 15)
+            byte[] v6Loop = new byte[16];
+            v6Loop[15] = 1;
+            if (AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, v6Loop, v6Loop, FWP_ACTION_PERMIT, 15, permitNamePtr)) count++;
+            if (AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, v6Loop, v6Loop, FWP_ACTION_PERMIT, 15, permitNamePtr)) count++;
+
+            // fe80::/10 IPv6 Link-Local (weight 14)
+            byte[] fe80Lo = new byte[16];
+            byte[] fe80Hi = new byte[16];
+            fe80Lo[0] = 0xFE; fe80Lo[1] = 0x80;
+            fe80Hi[0] = 0xFE; fe80Hi[1] = 0xBF;
+            for (int i = 2; i < 16; i++) fe80Hi[i] = 0xFF;
+            if (AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, fe80Lo, fe80Hi, FWP_ACTION_PERMIT, 14, permitNamePtr)) count++;
+            if (AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, fe80Lo, fe80Hi, FWP_ACTION_PERMIT, 14, permitNamePtr)) count++;
+
+            // fc00::/7 IPv6 Unique Local (weight 14)
+            byte[] fc00Lo = new byte[16];
+            byte[] fc00Hi = new byte[16];
+            fc00Lo[0] = 0xFC;
+            fc00Hi[0] = 0xFD;
+            for (int i = 1; i < 16; i++) fc00Hi[i] = 0xFF;
+            if (AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_CONNECT_V6, fc00Lo, fc00Hi, FWP_ACTION_PERMIT, 14, permitNamePtr)) count++;
+            if (AddIpv6ByteSpanFilter(FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, fc00Lo, fc00Hi, FWP_ACTION_PERMIT, 14, permitNamePtr)) count++;
+
+            return count;
         }
 
         private bool AddIpv4RangeFilter(Guid layer, uint low, uint high, uint actionType, byte weightVal, IntPtr namePtr)

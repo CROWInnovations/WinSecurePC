@@ -11,7 +11,7 @@ namespace WinSecurePC.Core
 {
     public static class AppConstants
     {
-        public const string Version = "1.2.9";
+        public const string Version = "1.4.2";
         public const string ProductName = "WinSecurePC";
         public const string ServiceName = "WinSecurePCService";
         public const string PipeName = "WinSecurePC.Control.v1";
@@ -323,13 +323,14 @@ namespace WinSecurePC.Core
                 }
             }
 
-            // 1. CIDR notation: IPv4 or IPv6 (e.g. 203.0.113.0/24 or 2001:db8::/32)
+            // 1. CIDR notation: IPv4 or IPv6 (e.g. 203.0.113.0/24 or 2001:db8:abcd::/48)
             if (s.Contains("/"))
             {
                 uint low4, high4;
                 byte[] low6, high6;
                 string canonicalCidr;
-                if (TryParseIpv4Cidr(s, out low4, out high4, out canonicalCidr))
+                int cidrPrefix;
+                if (TryParseIpv4CidrWithPrefix(s, out low4, out high4, out cidrPrefix, out canonicalCidr))
                 {
                     if (low4 == 0 && high4 == 0xFFFFFFFFu)
                     {
@@ -341,17 +342,27 @@ namespace WinSecurePC.Core
                         errorMessage = "Refusing CIDR overlapping 127.0.0.0/8 loopback.";
                         return false;
                     }
+                    if (cidrPrefix < 16)
+                    {
+                        errorMessage = string.Format("Anti-lockout guard: IPv4 block CIDR /{0} is broader than minimum allowed /16.", cidrPrefix);
+                        return false;
+                    }
                     kind = "Cidr";
                     normalizedValue = canonicalCidr;
                     return true;
                 }
-                if (TryParseIpv6Cidr(s, out low6, out high6, out canonicalCidr))
+                if (TryParseIpv6CidrWithPrefix(s, out low6, out high6, out cidrPrefix, out canonicalCidr))
                 {
+                    if (cidrPrefix < 48)
+                    {
+                        errorMessage = string.Format("Anti-lockout guard: IPv6 block CIDR /{0} is broader than minimum allowed /48.", cidrPrefix);
+                        return false;
+                    }
                     kind = "Cidr";
                     normalizedValue = canonicalCidr;
                     return true;
                 }
-                errorMessage = "Invalid CIDR notation: " + s;
+                errorMessage = "Invalid CIDR notation (blocks require >= /16 IPv4 or >= /48 IPv6): " + s;
                 return false;
             }
 
@@ -367,13 +378,18 @@ namespace WinSecurePC.Core
                         errorMessage = "Refusing IP range overlapping 127.0.0.0/8 loopback.";
                         return false;
                     }
+                    if (((ulong)rHigh - (ulong)rLow) > 65535UL)
+                    {
+                        errorMessage = "Anti-lockout guard: IPv4 block range exceeds 65,536 addresses (/16 maximum span).";
+                        return false;
+                    }
                     kind = "IpRange";
                     normalizedValue = canonicalRange;
                     return true;
                 }
             }
 
-            // 3. Single IPv4 / IPv6 address (strip :port if IPv4:port)
+            // 3. Single IPv4 / IPv6 address (strip :port if IPv4:port, and unwrap ::ffff:a.b.c.d)
             string ipCandidate = s;
             if (ipCandidate.Contains(":") && ipCandidate.IndexOf(':') == ipCandidate.LastIndexOf(':'))
             {
@@ -388,6 +404,7 @@ namespace WinSecurePC.Core
             IPAddress singleIp;
             if (IPAddress.TryParse(ipCandidate.Trim('[', ']'), out singleIp))
             {
+                singleIp = GeoIpDatabase.UnwrapIpv4Mapped(singleIp);
                 if (IPAddress.IsLoopback(singleIp) || singleIp.Equals(IPAddress.Any) || singleIp.Equals(IPAddress.IPv6Any))
                 {
                     errorMessage = "Refusing to block loopback or unspecified address (" + singleIp + ").";
@@ -487,11 +504,76 @@ namespace WinSecurePC.Core
             return false;
         }
 
+        public static bool IsSafeOperatorBlockSpanV4(uint low, uint high)
+        {
+            if (high < low) return false;
+            if (low == 0 && high == 0xFFFFFFFFu) return false;
+            if (low <= 0x7FFFFFFFu && high >= 0x7F000000u) return false;
+            if (((ulong)high - (ulong)low) > 65535UL) return false;
+            return true;
+        }
+
+        public static bool IsSafeOperatorBlockSpanV6(byte[] low16, byte[] high16)
+        {
+            if (low16 == null || high16 == null || low16.Length != 16 || high16.Length != 16) return false;
+            if (CompareBytes16(high16, low16) < 0) return false;
+            // Require at least the upper 48 bits (first 6 bytes) to match so operator blocks cannot span > /48
+            for (int i = 0; i < 6; i++)
+            {
+                if (low16[i] != high16[i]) return false;
+            }
+            IPAddress lowIp = new IPAddress(low16);
+            IPAddress highIp = new IPAddress(high16);
+            if (IPAddress.IsLoopback(lowIp) || IPAddress.IsLoopback(highIp)) return false;
+            return true;
+        }
+
+        public static bool CheckAntiLockoutConflict(
+            string kind,
+            string ruleValue,
+            IEnumerable<string> protectedHostOrGatewayIps,
+            IEnumerable<string> activeManagementPeerIps,
+            out string conflictMessage)
+        {
+            conflictMessage = null;
+            if (string.IsNullOrWhiteSpace(ruleValue) || string.Equals(kind, "Domain", StringComparison.OrdinalIgnoreCase) || string.Equals(kind, "Process", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (protectedHostOrGatewayIps != null)
+            {
+                foreach (string hostIp in protectedHostOrGatewayIps)
+                {
+                    if (!string.IsNullOrWhiteSpace(hostIp) && MatchesIpRule(kind, ruleValue, hostIp))
+                    {
+                        conflictMessage = string.Format("Anti-lockout guard: refusing to block local NIC or Default Gateway address ({0}) matched by {1}.", hostIp.Trim(), ruleValue);
+                        return true;
+                    }
+                }
+            }
+
+            if (activeManagementPeerIps != null)
+            {
+                foreach (string mgmtIp in activeManagementPeerIps)
+                {
+                    if (!string.IsNullOrWhiteSpace(mgmtIp) && MatchesIpRule(kind, ruleValue, mgmtIp))
+                    {
+                        conflictMessage = string.Format("Anti-lockout guard: refusing to sever active inbound RDP (3389) / SSH (22) management session from {0} matched by {1}.", mgmtIp.Trim(), ruleValue);
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
         public static bool MatchesIpRule(string kind, string ruleValue, string targetIpStr)
         {
             if (string.IsNullOrEmpty(ruleValue) || string.IsNullOrEmpty(targetIpStr)) return false;
             IPAddress targetIp;
-            if (!IPAddress.TryParse(targetIpStr.Trim(), out targetIp)) return false;
+            if (!IPAddress.TryParse(targetIpStr.Trim().Trim('[', ']'), out targetIp)) return false;
+            targetIp = GeoIpDatabase.UnwrapIpv4Mapped(targetIp);
 
             if (targetIp.AddressFamily == AddressFamily.InterNetwork)
             {
@@ -529,14 +611,20 @@ namespace WinSecurePC.Core
 
         private static bool TryParseIpv4Cidr(string s, out uint low, out uint high, out string canonical)
         {
+            int dummyPrefix;
+            return TryParseIpv4CidrWithPrefix(s, out low, out high, out dummyPrefix, out canonical);
+        }
+
+        private static bool TryParseIpv4CidrWithPrefix(string s, out uint low, out uint high, out int prefix, out string canonical)
+        {
             low = 0;
             high = 0;
+            prefix = -1;
             canonical = null;
             int slash = s.IndexOf('/');
             if (slash <= 0 || slash >= s.Length - 1) return false;
 
             IPAddress ip;
-            int prefix;
             if (!IPAddress.TryParse(s.Substring(0, slash).Trim(), out ip) || ip.AddressFamily != AddressFamily.InterNetwork)
                 return false;
             if (!int.TryParse(s.Substring(slash + 1).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out prefix) || prefix < 0 || prefix > 32)
@@ -560,18 +648,25 @@ namespace WinSecurePC.Core
 
         private static bool TryParseIpv6Cidr(string s, out byte[] low16, out byte[] high16, out string canonical)
         {
+            int dummyPrefix;
+            return TryParseIpv6CidrWithPrefix(s, out low16, out high16, out dummyPrefix, out canonical);
+        }
+
+        private static bool TryParseIpv6CidrWithPrefix(string s, out byte[] low16, out byte[] high16, out int prefix, out string canonical)
+        {
             low16 = null;
             high16 = null;
+            prefix = -1;
             canonical = null;
             int slash = s.IndexOf('/');
             if (slash <= 0 || slash >= s.Length - 1) return false;
 
             IPAddress ip;
-            int prefix;
             if (!IPAddress.TryParse(s.Substring(0, slash).Trim().Trim('[', ']'), out ip) || ip.AddressFamily != AddressFamily.InterNetworkV6)
                 return false;
-            if (!int.TryParse(s.Substring(slash + 1).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out prefix) || prefix < 1 || prefix > 128)
+            if (!int.TryParse(s.Substring(slash + 1).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out prefix) || prefix < 0 || prefix > 128)
                 return false;
+            if (prefix == 0) return false;
 
             byte[] raw = ip.GetAddressBytes();
             low16 = new byte[16];
@@ -664,10 +759,39 @@ namespace WinSecurePC.Core
         public bool Enabled { get; set; }
     }
 
+    /// <summary>
+    /// UI-only noise suppression rule. Mutes repetitive background telemetry from Live/Blocked views
+    /// and unread alert counters while keeping 100% of kernel WFP enforcement and disk audit logging active.
+    /// </summary>
+    public sealed class IgnoreRuleEntry
+    {
+        public string Id { get; set; }
+        public string Scope { get; set; }        // "Process+Target", "Domain", "IP:Port"
+        public string ProcessName { get; set; }  // e.g. "msedge.exe" or "*" for Domain / IP:Port scopes
+        public string TargetValue { get; set; }  // Domain, IP:Port, or IP
+        public string CreatedLocal { get; set; }
+        public string Note { get; set; }
+        public int SuppressedCount { get; set; }
+    }
+
+    public sealed class LanPeerRecord
+    {
+        public string PeerIp { get; set; }
+        public string MacAddress { get; set; }
+        public string ScopeBadge { get; set; }     // "LAN", "CONTAINER / VM", "VPN"
+        public string InterfaceName { get; set; }
+        public string FirewallProfile { get; set; }
+        public string NeighborState { get; set; }  // "ACTIVE SESSION", "REACHABLE", "PERMANENT", "RECENT"
+        public string ActiveServices { get; set; } // e.g. "RDP (TCP/3389, UDP/3389)" or "ARP / NDP Neighbor"
+        public string Direction { get; set; }
+        public string ProcessSummary { get; set; }
+    }
+
     public sealed class SecurityPolicyConfig
     {
         public bool EnforcementEnabled { get; set; }
         public string MonitorOnlyUntilUtcIso { get; set; }
+        public string LastAckUtcIso { get; set; }
         public bool BlockChina { get; set; }
         public bool BlockRussia { get; set; }
         public bool BlockIran { get; set; }
@@ -678,11 +802,13 @@ namespace WinSecurePC.Core
         public List<CustomRegionPolicy> CustomRegions { get; set; }
         public List<AllowlistEntry> Allowlist { get; set; }
         public List<AllowlistEntry> Blocklist { get; set; }
+        public List<IgnoreRuleEntry> IgnoredRules { get; set; }
 
         public SecurityPolicyConfig()
         {
             EnforcementEnabled = true;
             MonitorOnlyUntilUtcIso = null;
+            LastAckUtcIso = null;
             BlockChina = true;
             BlockRussia = true;
             BlockIran = true;
@@ -693,6 +819,7 @@ namespace WinSecurePC.Core
             CustomRegions = new List<CustomRegionPolicy>();
             Allowlist = new List<AllowlistEntry>();
             Blocklist = new List<AllowlistEntry>();
+            IgnoredRules = new List<IgnoreRuleEntry>();
         }
 
         public bool IsMonitorOnlyActive(DateTime utcNow)
@@ -844,43 +971,234 @@ namespace WinSecurePC.Core
             return false;
         }
 
-        public static SecurityPolicyConfig LoadOrCreate(string path)
+        public static bool IsCleanTrackableDomain(string domain)
         {
-            try
+            if (string.IsNullOrWhiteSpace(domain)) return false;
+            string d = domain.Trim();
+            if (d == "—" || string.Equals(d, "local-lan.internal", StringComparison.OrdinalIgnoreCase) || d.Contains("["))
+                return false;
+            IPAddress ipTest;
+            if (IPAddress.TryParse(d, out ipTest)) return false;
+            return d.Contains(".");
+        }
+
+        public static IgnoreRuleEntry BuildIgnoreRuleForRow(int pid, string processDisplay, string remoteIp, int remotePort, string domain, string requestedScope)
+        {
+            string cleanProc = (processDisplay ?? "").Trim();
+            bool isKernelOrSystem = pid <= 4 ||
+                                    string.IsNullOrEmpty(cleanProc) ||
+                                    cleanProc == "—" ||
+                                    string.Equals(cleanProc, "System", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(cleanProc, "Idle", StringComparison.OrdinalIgnoreCase) ||
+                                    cleanProc.StartsWith("System (", StringComparison.OrdinalIgnoreCase);
+
+            bool hasDom = IsCleanTrackableDomain(domain);
+            string cleanDom = hasDom ? domain.Trim().TrimEnd('.').ToLowerInvariant() : "";
+            string cleanIp = (remoteIp ?? "").Trim();
+            string ipPort = (!string.IsNullOrEmpty(cleanIp) && remotePort > 0) ? (cleanIp + ":" + remotePort) : cleanIp;
+
+            string scope = (requestedScope ?? "").Trim();
+            if (string.IsNullOrEmpty(scope))
             {
-                if (File.Exists(path))
+                if (isKernelOrSystem)
                 {
-                    string raw = File.ReadAllText(path);
-                    JavaScriptSerializer ser = new JavaScriptSerializer();
-                    ser.MaxJsonLength = 4 * 1024 * 1024;
-                    SecurityPolicyConfig loaded = ser.Deserialize<SecurityPolicyConfig>(raw);
-                    if (loaded != null)
+                    scope = hasDom ? "Domain" : "IP:Port";
+                }
+                else
+                {
+                    scope = "Process+Target";
+                }
+            }
+            else if (string.Equals(scope, "Process+Target", StringComparison.OrdinalIgnoreCase) && isKernelOrSystem)
+            {
+                // Kernel PID 0 / System idle socket teardown fallback to Domain (or IP:Port if no domain)
+                scope = hasDom ? "Domain" : "IP:Port";
+            }
+
+            string targetVal;
+            string procVal;
+            string note;
+            if (string.Equals(scope, "Domain", StringComparison.OrdinalIgnoreCase) && hasDom)
+            {
+                scope = "Domain";
+                procVal = "*";
+                targetVal = cleanDom;
+                note = isKernelOrSystem ? "Kernel/System socket fallback -> Domain mute" : "Muted domain UI noise (WFP + audit log active)";
+            }
+            else if (string.Equals(scope, "IP:Port", StringComparison.OrdinalIgnoreCase) || isKernelOrSystem)
+            {
+                scope = "IP:Port";
+                procVal = "*";
+                targetVal = !string.IsNullOrEmpty(ipPort) ? ipPort : cleanDom;
+                note = "Muted endpoint UI noise (WFP + audit log active)";
+            }
+            else
+            {
+                scope = "Process+Target";
+                procVal = cleanProc;
+                targetVal = hasDom ? cleanDom : ipPort;
+                note = "Muted process+target UI noise (WFP + audit log active)";
+            }
+
+            if (string.IsNullOrEmpty(targetVal)) return null;
+
+            return new IgnoreRuleEntry
+            {
+                Id = Guid.NewGuid().ToString("N").Substring(0, 8),
+                Scope = scope,
+                ProcessName = procVal,
+                TargetValue = targetVal,
+                CreatedLocal = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                Note = note
+            };
+        }
+
+        public bool IsIgnored(int pid, string processDisplay, string remoteIp, int remotePort, string domain)
+        {
+            IgnoreRuleEntry dummy;
+            return MatchesIgnoredRule(pid, processDisplay, remoteIp, remotePort, domain, out dummy);
+        }
+
+        public bool MatchesIgnoredRule(int pid, string processDisplay, string remoteIp, int remotePort, string domain, out IgnoreRuleEntry matched)
+        {
+            matched = null;
+            if (IgnoredRules == null || IgnoredRules.Count == 0) return false;
+
+            string cleanProc = (processDisplay ?? "").Trim();
+            string cleanIp = (remoteIp ?? "").Trim();
+            string ipPort = (!string.IsNullOrEmpty(cleanIp) && remotePort > 0) ? (cleanIp + ":" + remotePort) : cleanIp;
+            string cleanDom = IsCleanTrackableDomain(domain) ? domain.Trim().TrimEnd('.').ToLowerInvariant() : "";
+
+            for (int i = 0; i < IgnoredRules.Count; i++)
+            {
+                IgnoreRuleEntry r = IgnoredRules[i];
+                if (r == null || string.IsNullOrWhiteSpace(r.TargetValue)) continue;
+                string tv = r.TargetValue.Trim();
+
+                if (string.Equals(r.Scope, "Domain", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrEmpty(cleanDom) && NetworkRuleMatcher.MatchesDomainRule(tv, cleanDom))
                     {
-                        if (loaded.CountryOverrides == null)
-                            loaded.CountryOverrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-                        else
-                        {
-                            Dictionary<string, bool> norm = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-                            foreach (KeyValuePair<string, bool> kv in loaded.CountryOverrides)
-                                norm[kv.Key] = kv.Value;
-                            loaded.CountryOverrides = norm;
-                        }
-                        if (loaded.CustomRegions == null)
-                            loaded.CustomRegions = new List<CustomRegionPolicy>();
-                        if (loaded.Allowlist == null)
-                            loaded.Allowlist = new List<AllowlistEntry>();
-                        if (loaded.Blocklist == null)
-                            loaded.Blocklist = new List<AllowlistEntry>();
-                        return loaded;
+                        matched = r;
+                        return true;
+                    }
+                }
+                else if (string.Equals(r.Scope, "IP:Port", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(tv, ipPort, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tv, cleanIp, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = r;
+                        return true;
+                    }
+                }
+                else
+                {
+                    // Process+Target
+                    bool procMatch = string.IsNullOrEmpty(r.ProcessName) ||
+                                     r.ProcessName == "*" ||
+                                     string.Equals(cleanProc, r.ProcessName.Trim(), StringComparison.OrdinalIgnoreCase);
+                    if (!procMatch) continue;
+
+                    bool targetMatch = (!string.IsNullOrEmpty(cleanDom) && NetworkRuleMatcher.MatchesDomainRule(tv, cleanDom)) ||
+                                       string.Equals(tv, ipPort, StringComparison.OrdinalIgnoreCase) ||
+                                       string.Equals(tv, cleanIp, StringComparison.OrdinalIgnoreCase);
+                    if (targetMatch)
+                    {
+                        matched = r;
+                        return true;
                     }
                 }
             }
+            return false;
+        }
+
+        public DateTime? GetLastAckUtc()
+        {
+            if (string.IsNullOrEmpty(LastAckUtcIso)) return null;
+            DateTime dt;
+            if (DateTime.TryParse(LastAckUtcIso, null, DateTimeStyles.RoundtripKind, out dt))
+            {
+                return dt.ToUniversalTime();
+            }
+            return null;
+        }
+
+        public static bool TryDeserializeJson(string raw, out SecurityPolicyConfig loaded)
+        {
+            loaded = null;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            try
+            {
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                ser.MaxJsonLength = 4 * 1024 * 1024;
+                SecurityPolicyConfig parsed = ser.Deserialize<SecurityPolicyConfig>(raw);
+                if (parsed == null) return false;
+
+                // JavaScriptSerializer returns a blank default object for "{}" — ensure raw actually looks like JSON object
+                string trimmed = raw.Trim();
+                if (!trimmed.StartsWith("{", StringComparison.Ordinal) || !trimmed.EndsWith("}", StringComparison.Ordinal))
+                    return false;
+
+                if (parsed.CountryOverrides == null)
+                    parsed.CountryOverrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                else
+                {
+                    Dictionary<string, bool> norm = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                    foreach (KeyValuePair<string, bool> kv in parsed.CountryOverrides)
+                        norm[kv.Key] = kv.Value;
+                    parsed.CountryOverrides = norm;
+                }
+                if (parsed.CustomRegions == null)
+                    parsed.CustomRegions = new List<CustomRegionPolicy>();
+                if (parsed.Allowlist == null)
+                    parsed.Allowlist = new List<AllowlistEntry>();
+                if (parsed.Blocklist == null)
+                    parsed.Blocklist = new List<AllowlistEntry>();
+                if (parsed.IgnoredRules == null)
+                    parsed.IgnoredRules = new List<IgnoreRuleEntry>();
+
+                loaded = parsed;
+                return true;
+            }
             catch
             {
+                return false;
+            }
+        }
+
+        public static bool TryLoadExisting(string path, out SecurityPolicyConfig loaded)
+        {
+            loaded = null;
+            try
+            {
+                if (!File.Exists(path)) return false;
+                string raw = File.ReadAllText(path);
+                return TryDeserializeJson(raw, out loaded);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static SecurityPolicyConfig LoadOrCreate(string path)
+        {
+            SecurityPolicyConfig loaded;
+            if (TryLoadExisting(path, out loaded) && loaded != null)
+            {
+                return loaded;
             }
             SecurityPolicyConfig fresh = new SecurityPolicyConfig();
             try { fresh.Save(path); } catch { }
             return fresh;
+        }
+
+        public string ToJson()
+        {
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = 4 * 1024 * 1024;
+            return ser.Serialize(this);
         }
 
         public void Save(string path)
@@ -890,9 +1208,7 @@ namespace WinSecurePC.Core
             {
                 Directory.CreateDirectory(dir);
             }
-            JavaScriptSerializer ser = new JavaScriptSerializer();
-            ser.MaxJsonLength = 4 * 1024 * 1024;
-            string json = ser.Serialize(this);
+            string json = ToJson();
             string tmp = path + ".tmp";
             File.WriteAllText(tmp, json);
             if (File.Exists(path))
@@ -998,8 +1314,10 @@ namespace WinSecurePC.Core
         }
 
         public string InterfaceName { get; set; }
+        public string AdapterCategory { get; set; } // "LAN", "CONTAINER / VM", "VPN"
         public string FirewallProfile { get; set; }
         public string InterfaceTooltip { get; set; }
+        public bool IsIgnoredNoise { get; set; }
 
         public string Verdict
         {
@@ -1061,13 +1379,40 @@ namespace WinSecurePC.Core
         public string ProcessPath { get; set; }
         public string SignatureBadge { get; set; }
         public string InterfaceName { get; set; }
+        public string AdapterCategory { get; set; } // "LAN", "CONTAINER / VM", "VPN"
         public string FirewallProfile { get; set; }
         public string InterfaceTooltip { get; set; }
+        public bool IsIgnoredNoise { get; set; }
         public string Action { get; set; }
         public string Reason { get; set; }
         public bool IsOutboundBlock { get; set; }
+        public bool IsAcked { get; set; }
         public bool ShowBlockButton { get; set; }
         public bool ShowAllowButton { get; set; }
+    }
+
+    public sealed class AboutSystemMetaInfo
+    {
+        public string LogsSizeFormatted { get; set; }
+        public string LogsDetailText { get; set; }
+        public string InstallDateShort { get; set; }
+        public string InstallDateDetail { get; set; }
+        public string LastUpdateShort { get; set; }
+        public string LastUpdateDetail { get; set; }
+        public string HostOsDisplay { get; set; }
+        public string HostBuildDetail { get; set; }
+
+        public AboutSystemMetaInfo()
+        {
+            LogsSizeFormatted = "0 B";
+            LogsDetailText = "7 streams · 0 .gz archives";
+            InstallDateShort = "—";
+            InstallDateDetail = "Local deployment";
+            LastUpdateShort = "—";
+            LastUpdateDetail = "v" + AppConstants.Version;
+            HostOsDisplay = "Windows x64";
+            HostBuildDetail = "Native Kernel WFP";
+        }
     }
 
     public sealed class TelemetrySnapshot
@@ -1101,6 +1446,11 @@ namespace WinSecurePC.Core
         public long TotalTrackedSession { get; set; }
         public long TotalBlockedInbound { get; set; }
         public long TotalBlockedOutbound { get; set; }
+        public int UnackedBlockedInbound { get; set; }
+        public int UnackedBlockedOutbound { get; set; }
+        public int IgnoredActiveConnectionsCount { get; set; }
+        public int IgnoredBlockedEventsCount { get; set; }
+        public string LastAckUtcIso { get; set; }
 
         public long BlockedChina { get; set; }
         public long BlockedRussia { get; set; }
@@ -1113,15 +1463,25 @@ namespace WinSecurePC.Core
         public int[] BlockedSparkline { get; set; }
 
         public List<ConnectionRecord> ActiveConnections { get; set; }
+        public List<ConnectionRecord> IgnoredConnections { get; set; }
         public List<FirewallEventRecord> RecentBlockedEvents { get; set; }
+        public List<FirewallEventRecord> IgnoredBlockedEvents { get; set; }
+        public List<LanPeerRecord> ActiveLanPeers { get; set; }
         public SecurityPolicyConfig Policy { get; set; }
+        public PqcVaultStatusInfo PqcStatus { get; set; }
+        public AboutSystemMetaInfo AboutMeta { get; set; }
 
         public TelemetrySnapshot()
         {
             AllowedSparkline = new int[30];
             BlockedSparkline = new int[30];
             ActiveConnections = new List<ConnectionRecord>();
+            IgnoredConnections = new List<ConnectionRecord>();
             RecentBlockedEvents = new List<FirewallEventRecord>();
+            IgnoredBlockedEvents = new List<FirewallEventRecord>();
+            ActiveLanPeers = new List<LanPeerRecord>();
+            PqcStatus = new PqcVaultStatusInfo();
+            AboutMeta = new AboutSystemMetaInfo();
         }
     }
 
@@ -1284,6 +1644,73 @@ namespace WinSecurePC.Core
             BrowserUrlHistory = new List<ForensicBrowserUrlEntry>();
             GraphNodes = new List<ForensicGraphNode>();
             GraphEdges = new List<ForensicGraphEdge>();
+        }
+    }
+
+    /// <summary>
+    /// Internal WinSecurePC Software Log Retention & High-Efficiency Pipeline Policy (SecurePC v2.4.3 parity).
+    /// Stored in data/log-policy.json.
+    /// </summary>
+    public sealed class SoftwareLogPolicyConfig
+    {
+        public int MaxSizeMb { get; set; }
+        public int RetentionDays { get; set; }
+        public int MaxRotations { get; set; }
+        public bool CompressArchives { get; set; }
+        public bool WriteJsonlMirror { get; set; }
+        public bool SuppressLoopbackNoise { get; set; }
+
+        public SoftwareLogPolicyConfig()
+        {
+            MaxSizeMb = 50;
+            RetentionDays = 90;
+            MaxRotations = 14;
+            CompressArchives = true;
+            WriteJsonlMirror = false;
+            SuppressLoopbackNoise = true;
+        }
+
+        public void ClampValid()
+        {
+            if (MaxSizeMb < 5) MaxSizeMb = 5;
+            if (MaxSizeMb > 1000) MaxSizeMb = 1000;
+            if (RetentionDays < 7) RetentionDays = 7;
+            if (RetentionDays > 3650) RetentionDays = 3650;
+            if (MaxRotations < 2) MaxRotations = 2;
+            if (MaxRotations > 365) MaxRotations = 365;
+        }
+    }
+
+    public sealed class SoftwareLogStreamInfo
+    {
+        public string FileName { get; set; }
+        public string Title { get; set; }
+        public string Description { get; set; }
+        public long ActiveBytes { get; set; }
+        public string ActiveSizeText { get; set; }
+        public int ArchiveCount { get; set; }
+        public long ArchiveBytes { get; set; }
+        public string ArchiveSummaryText { get; set; }
+        public string UpdatedLocalText { get; set; }
+    }
+
+    public sealed class SoftwareLogsOverviewReport
+    {
+        public SoftwareLogPolicyConfig Policy { get; set; }
+        public long TotalActiveBytes { get; set; }
+        public long TotalArchiveBytes { get; set; }
+        public int TotalArchivesCount { get; set; }
+        public string TotalFootprintSummary { get; set; }
+        public string SelectedFileName { get; set; }
+        public string SelectedTitle { get; set; }
+        public List<SoftwareLogStreamInfo> Streams { get; set; }
+        public List<string> TailLines { get; set; }
+
+        public SoftwareLogsOverviewReport()
+        {
+            Policy = new SoftwareLogPolicyConfig();
+            Streams = new List<SoftwareLogStreamInfo>();
+            TailLines = new List<string>();
         }
     }
 }

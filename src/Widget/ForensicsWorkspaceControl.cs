@@ -19,31 +19,23 @@ using WinSecurePC.Core;
 namespace WinSecurePC.Widget
 {
     /// <summary>
-    /// Interactive Forensics Page featuring:
-    /// - Magnetic "snap-in-place" movable & expandable cards persisted across reboots,
-    /// - "Auto-Size Cards" button to fit all cards cleanly within available space,
-    /// - Top-Down Process Execution, Registry, Website Visited & Triggered Connection Flow Chart with + / − zoom controls,
-    /// - "VirusTotal Analyze" button opening the online VirusTotal Results Window.
+    /// Interactive Forensics Workspace (SecurePC v2.4 Issue #1.1.A-E parity):
+    /// - Full-viewport-height Flow Graph powered by 60fps MapViewportCamera on the left,
+    /// - Resizable GridSplitter + collapsible ("⇥ Graphs") content-fitted single-column Dossier & Analytics Dock on the right,
+    /// - Collapse-into-parent with glowing gold "+" / "+N" outgoing connector port re-expand pill badges,
+    /// - Single & multi-card selection (Ctrl+Click, Shift+Drag / "⬚ Select" marquee), Isolate subgraph focus,
+    ///   Align Row/Col, and formation group drag with 8px magnetic snap guides,
+    /// - "⧉ Full Screen" modeless secondary-monitor LiveMapPopoutWindow + "VirusTotal Analyze" online dialog.
     /// </summary>
     public sealed class ForensicsWorkspaceControl : Grid
     {
-        private const double SnapThresholdPx = 15.0;
-        private const double CardGapPx = 8.0;
+        private const double DefaultDockWidth = 415.0;
+        private const double MinDockWidth = 285.0;
+        private const double MagneticSnapPx = 8.0;
 
-        private sealed class CardInstance
-        {
-            public string Id;
-            public Border Outer;
-            public TextBlock LockBadge;
-            public Button ExpandToggleBtn;
-            public double X;
-            public double Y;
-            public double Width;
-            public double Height;
-            public int ZIndex;
-            public double MinW;
-            public double MinH;
-        }
+        public const string ViewTieredFlow = "TieredFlow";
+        public const string ViewWaterfall = "Waterfall";
+        public const string ViewHostCoreOrbit = "HostCoreOrbit";
 
         private sealed class GridSortMemory
         {
@@ -51,54 +43,87 @@ namespace WinSecurePC.Widget
             public ListSortDirection Dir;
         }
 
+        private sealed class PortPlusBadgeInfo
+        {
+            public Border Pill;
+            public TextBlock Label;
+            public bool HorizontalPort;
+        }
+
         private readonly Window _ownerWindow;
         private readonly Action<int, string, string> _requestInvestigation;
         private readonly Action<string> _setFooterNotice;
         private readonly string _customLayoutPath;
+        private readonly string _baseDir;
 
         private Border _topBarBorder;
         private ComboBox _targetCombo;
         private TextBox _manualBox;
+        private Button _toggleDockBtn;
         private bool _comboUpdating;
         private bool _suppressManualAutoQuery;
         private DispatcherTimer _debounceTimer;
 
-        private ScrollViewer _workspaceScroll;
-        private Canvas _workspaceCanvas;
-        private Line _snapGuideV;
-        private Line _snapGuideH;
+        // Split Workspace (Col 0 = Flow Map, Col 1 = GridSplitter, Col 2 = Scrollable Dossier & Graphs Dock)
+        private Grid _splitGrid;
+        private ColumnDefinition _mapColDef;
+        private ColumnDefinition _splitterColDef;
+        private ColumnDefinition _dockColDef;
+        private GridSplitter _dockSplitter;
+        private Border _dockHostBorder;
+        private bool _isDockVisible = true;
+        private double _savedDockWidth = DefaultDockWidth;
 
-        private readonly List<CardInstance> _cards = new List<CardInstance>();
-        private readonly Dictionary<string, CardInstance> _cardMap = new Dictionary<string, CardInstance>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<DataGrid, GridSortMemory> _sortMem = new Dictionary<DataGrid, GridSortMemory>();
-        private bool _hasLoadedSavedLayout;
-        private bool _initialProportionalFitApplied;
-        private string _maximizedCardId;
-        private int _topZCounter = 20;
-
-        // Flow Chart Zoom, Pan & Draggable Node State
-        private ScrollViewer _graphScroll;
-        private Canvas _graphSurface;
-        private Canvas _edgeLayer;
-        private Canvas _nodeLayer;
-        private ScaleTransform _graphScale;
-        private double _zoomFactor = 1.0;
+        // Flow Map Camera, Viewpoint, Selection & Draggable Node State
+        private string _activeViewpoint = ViewTieredFlow;
+        private readonly Dictionary<string, Button> _viewpointBtns = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+        private TextBlock _mapHeaderTitle;
+        private MapViewportCamera _camera;
         private Button _zoomReadoutBtn;
+        private Button _marqueeToggleBtn;
         private TextBlock _graphSubtitleBadge;
-        private bool _isPanningGraph;
-        private Point _panStartMouse;
-        private double _panStartHOff;
-        private double _panStartVOff;
+        private Border _selectionBarBorder;
+        private TextBlock _selectionCountText;
+        private Button _isolateSelectionBtn;
+        private Button _alignRowBtn;
+        private Button _alignColBtn;
+
+        public string ActiveViewpoint
+        {
+            get { return _activeViewpoint; }
+        }
+
+        private readonly Dictionary<DataGrid, GridSortMemory> _sortMem = new Dictionary<DataGrid, GridSortMemory>();
         private readonly Dictionary<string, Rect> _liveNodeRects = new Dictionary<string, Rect>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Border> _liveNodeBoxes = new Dictionary<string, Border>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Brush> _liveNodeNormalBorders = new Dictionary<string, Brush>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, double> _liveNodeNormalThickness = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, TextBlock> _liveNodeCallouts = new Dictionary<string, TextBlock>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _collapsedNodeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _collapsedIsolatedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _nodeParentMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, List<string>> _nodeChildrenMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, ForensicGraphNode> _graphNodeLookup = new Dictionary<string, ForensicGraphNode>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, Border> _nodeFoldedBadgeBorders = new Dictionary<string, Border>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, TextBlock> _nodeFoldedBadgeTexts = new Dictionary<string, TextBlock>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PortPlusBadgeInfo> _portPlusBadges = new Dictionary<string, PortPlusBadgeInfo>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Size> _customGraphNodeSizes = new Dictionary<string, Size>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Point> _customGraphNodePositions = new Dictionary<string, Point>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _selectedNodeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private string _primarySelectedNodeId;
+        private bool _isolateSelectedSubgraph;
+
+        // Pop-out secondary monitor window state
+        private LiveMapPopoutWindow _activePopoutWin;
+        private Action _refreshPopoutGraphCallback;
+        private int _lastPopoutInteractiveNodeCount;
+
+        public int PopoutInteractiveNodeCount
+        {
+            get { return _lastPopoutInteractiveNodeCount; }
+        }
+
+        // Execution & Artifact Breakdown Visual Bars (Top of Right Dock)
+        private StackPanel _artifactBarsHost;
+        private TextBlock _artifactSummaryBadge;
 
         // Dossier Value Controls
         private TextBlock _fValProcessName;
@@ -124,7 +149,7 @@ namespace WinSecurePC.Widget
         private DataGrid _browserUrlGrid;
         private ProcessForensicReport _currentReport;
 
-        // Expanded Flow-Graph Node Full-Detail Popup Overlay (Click card to open; Click off or hit X to close; Copy + Screenshot)
+        // Expanded Flow-Graph Node Full-Detail Popup Overlay
         private Grid _nodePopupOverlay;
         private Border _nodePopupCard;
         private Border _nodePopupHeaderBorder;
@@ -134,8 +159,10 @@ namespace WinSecurePC.Widget
         private TextBox _nodePopupBodyBox;
         private Button _nodePopupCopyBtn;
         private ForensicGraphNode _activePopupNode;
-        private double _graphContentWidth = 600.0;
-        private double _graphContentHeight = 160.0;
+
+        private static readonly SolidColorBrush BrushGoldSelect = FrozenBrush(250, 204, 21);
+        private static readonly SolidColorBrush BrushGoldPortFill = FrozenBrush(66, 32, 6);
+        private static readonly SolidColorBrush BrushGoldGlowRing = FrozenAlphaBrush(95, 250, 204, 21);
 
         public DataGrid PrimaryGrid { get { return _registryGrid; } }
 
@@ -149,6 +176,7 @@ namespace WinSecurePC.Widget
             _requestInvestigation = requestInvestigation;
             _setFooterNotice = setFooterNotice;
             _customLayoutPath = customLayoutPath;
+            _baseDir = AppDomain.CurrentDomain.BaseDirectory;
 
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -161,32 +189,63 @@ namespace WinSecurePC.Widget
             };
 
             BuildTopBar();
-            BuildCardWorkspace();
+            BuildSplitWorkspace();
             BuildNodeDetailPopupOverlay();
-            LoadOrInitializeCardLayout();
+            LoadPersistedDockPreferences();
 
             Focusable = true;
-            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            PreviewKeyDown += OnWorkspacePreviewKeyDown;
+
+            SizeChanged += delegate
             {
-                if (e.Key == Key.Escape && _nodePopupOverlay != null && _nodePopupOverlay.Visibility == Visibility.Visible)
+                if (_camera != null && _camera.AutoFit && IsVisible)
                 {
-                    e.Handled = true;
-                    CloseExpandedGraphNodePopup();
+                    _camera.FitToBounds(false);
                 }
             };
 
-            _workspaceScroll.SizeChanged += OnWorkspaceHostSizeChanged;
             IsVisibleChanged += delegate
             {
-                if (IsVisible)
+                if (IsVisible && _camera != null && _camera.AutoFit)
                 {
-                    EnsureInitialFitIfNeeded();
                     Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
                     {
-                        EnsureInitialFitIfNeeded();
+                        if (_camera != null && _camera.AutoFit)
+                        {
+                            _camera.FitToBounds(false);
+                        }
                     }));
                 }
             };
+        }
+
+        private void OnWorkspacePreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                if (_nodePopupOverlay != null && _nodePopupOverlay.Visibility == Visibility.Visible)
+                {
+                    e.Handled = true;
+                    CloseExpandedGraphNodePopup();
+                    return;
+                }
+                if (_selectedNodeIds.Count > 0 || _isolateSelectedSubgraph)
+                {
+                    e.Handled = true;
+                    ClearNodeSelection();
+                    return;
+                }
+            }
+
+            if (_nodePopupOverlay != null && _nodePopupOverlay.Visibility == Visibility.Visible)
+            {
+                return;
+            }
+
+            if (_camera != null && _camera.HandleShortcutKey(e))
+            {
+                return;
+            }
         }
 
         private void BuildTopBar()
@@ -198,19 +257,21 @@ namespace WinSecurePC.Widget
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(10, 6, 10, 6),
-                Margin = new Thickness(0, 0, 0, 8)
+                Margin = new Thickness(0, 0, 0, 7)
             };
 
             Grid barGrid = new Grid();
             barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(245) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240) });
             barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            TextBlock lblObs = WidgetTheme.MakeSingleLineText("Observed Process:", 11.0, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi);
+            TextBlock lblObs = WidgetTheme.MakeSingleLineText("Target Process:", 11.0, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi);
             lblObs.Margin = new Thickness(0, 0, 6, 0);
             SetColumn(lblObs, 0);
             barGrid.Children.Add(lblObs);
@@ -237,7 +298,7 @@ namespace WinSecurePC.Widget
             barGrid.Children.Add(_targetCombo);
 
             TextBlock lblManual = WidgetTheme.MakeSingleLineText("PID / Name / Path:", 11.0, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi);
-            lblManual.Margin = new Thickness(10, 0, 6, 0);
+            lblManual.Margin = new Thickness(9, 0, 6, 0);
             SetColumn(lblManual, 2);
             barGrid.Children.Add(lblManual);
 
@@ -249,7 +310,7 @@ namespace WinSecurePC.Widget
                 BorderBrush = WidgetTheme.BrushBorder,
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(7, 4, 7, 4),
-                Margin = new Thickness(0, 0, 8, 0),
+                Margin = new Thickness(0, 0, 7, 0),
                 MinHeight = 26,
                 FontFamily = WidgetTheme.FontMono,
                 FontSize = 11.5,
@@ -278,24 +339,38 @@ namespace WinSecurePC.Widget
             SetColumn(_manualBox, 3);
             barGrid.Children.Add(_manualBox);
 
-            Button autoSizeBtn = WidgetTheme.MakeTacticalButton("Auto-Size Cards", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(10, 4, 10, 4));
-            autoSizeBtn.Margin = new Thickness(0, 0, 6, 0);
-            autoSizeBtn.ToolTip = "Automatically size and snap all Forensic cards cleanly into the available workspace";
+            Button analyzeNowBtn = WidgetTheme.MakeTacticalButton("Analyze", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(10, 3, 10, 3));
+            analyzeNowBtn.Margin = new Thickness(0, 0, 5, 0);
+            analyzeNowBtn.ToolTip = "Run deep Traffic & Process Analysis (Lineage, Services, Registry, Binaries, Browser/Ad Frames & Network Flows)";
+            analyzeNowBtn.Click += delegate { TriggerAutoQueryFromManualBox(); };
+            SetColumn(analyzeNowBtn, 4);
+            barGrid.Children.Add(analyzeNowBtn);
+
+            Button autoSizeBtn = WidgetTheme.MakeTacticalButton("Reset Default", WidgetTheme.BrushAmberBright, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
+            autoSizeBtn.Margin = new Thickness(0, 0, 5, 0);
+            autoSizeBtn.ToolTip = "Reset Flow Map to default Tiered Flow view, clear custom card positions/sizes/folds, and balance the Dossier dock";
             autoSizeBtn.Click += delegate { AutoSizeAllCardsNow(); };
-            SetColumn(autoSizeBtn, 4);
+            SetColumn(autoSizeBtn, 5);
             barGrid.Children.Add(autoSizeBtn);
 
-            Button vtBtn = WidgetTheme.MakeTacticalButton("VirusTotal Analyze", WidgetTheme.BrushCrimson, WidgetTheme.BrushCrimsonDim, WidgetTheme.BrushCrimson, new Thickness(11, 4, 11, 4));
-            vtBtn.Margin = new Thickness(0, 0, 6, 0);
+            Button vtBtn = WidgetTheme.MakeTacticalButton("VirusTotal Analyze", WidgetTheme.BrushCrimsonBright, WidgetTheme.BrushCrimsonDim, WidgetTheme.BrushCrimson, new Thickness(10, 3, 10, 3));
+            vtBtn.Margin = new Thickness(0, 0, 5, 0);
             vtBtn.ToolTip = "Analyze or upload the investigated binary on VirusTotal and open the Results Window";
             vtBtn.Click += delegate { OpenVirusTotalForCurrentBinary(null); };
-            SetColumn(vtBtn, 5);
+            SetColumn(vtBtn, 6);
             barGrid.Children.Add(vtBtn);
 
-            Button copyBtn = WidgetTheme.MakeTacticalButton("Copy Dossier", WidgetTheme.BrushCyan, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(10, 4, 10, 4));
+            Button copyBtn = WidgetTheme.MakeTacticalButton("Copy Dossier", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(9, 3, 9, 3));
+            copyBtn.Margin = new Thickness(0, 0, 5, 0);
             copyBtn.Click += delegate { CopyCurrentDossier(); };
-            SetColumn(copyBtn, 6);
+            SetColumn(copyBtn, 7);
             barGrid.Children.Add(copyBtn);
+
+            _toggleDockBtn = WidgetTheme.MakeTacticalButton("⇥ Dossier", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(9, 3, 9, 3));
+            _toggleDockBtn.ToolTip = "Show or hide the right-hand Traffic Analysis Dossier & Breakdown Dock";
+            _toggleDockBtn.Click += delegate { ToggleRightDock(); };
+            SetColumn(_toggleDockBtn, 8);
+            barGrid.Children.Add(_toggleDockBtn);
 
             _topBarBorder = topBar;
             topBar.Child = barGrid;
@@ -303,459 +378,1002 @@ namespace WinSecurePC.Widget
             Children.Add(topBar);
         }
 
-        private void BuildCardWorkspace()
+        private void BuildSplitWorkspace()
         {
-            _workspaceScroll = new ScrollViewer
+            _splitGrid = new Grid();
+            _mapColDef = new ColumnDefinition
             {
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Background = Brushes.Transparent
+                Width = new GridLength(1, GridUnitType.Star),
+                MinWidth = 380.0
+            };
+            _splitterColDef = new ColumnDefinition
+            {
+                Width = GridLength.Auto
+            };
+            _dockColDef = new ColumnDefinition
+            {
+                Width = new GridLength(DefaultDockWidth),
+                MinWidth = MinDockWidth
             };
 
-            _workspaceCanvas = new Canvas
+            _splitGrid.ColumnDefinitions.Add(_mapColDef);
+            _splitGrid.ColumnDefinitions.Add(_splitterColDef);
+            _splitGrid.ColumnDefinitions.Add(_dockColDef);
+
+            Border mapCard = BuildFullHeightFlowMapCard();
+            SetColumn(mapCard, 0);
+            _splitGrid.Children.Add(mapCard);
+
+            _dockSplitter = BuildTacticalGridSplitter();
+            _dockSplitter.DragCompleted += delegate
             {
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Top
-            };
-
-            // Magnetic Snap Visual Guide Lines
-            _snapGuideV = new Line
-            {
-                Stroke = WidgetTheme.BrushCyan,
-                StrokeThickness = 1.4,
-                StrokeDashArray = new DoubleCollection(new double[] { 4.0, 3.0 }),
-                Visibility = Visibility.Collapsed
-            };
-            Panel.SetZIndex(_snapGuideV, 950);
-            _workspaceCanvas.Children.Add(_snapGuideV);
-
-            _snapGuideH = new Line
-            {
-                Stroke = WidgetTheme.BrushCyan,
-                StrokeThickness = 1.4,
-                StrokeDashArray = new DoubleCollection(new double[] { 4.0, 3.0 }),
-                Visibility = Visibility.Collapsed
-            };
-            Panel.SetZIndex(_snapGuideH, 950);
-            _workspaceCanvas.Children.Add(_snapGuideH);
-
-            // Build Zoom Header Controls for Card 1 (Flow Chart)
-            StackPanel zoomControls = BuildGraphZoomHeaderControls();
-
-            // Card 1: Top-Down Process Execution, Registry, Website & Network Flow Graph
-            UIElement graphContent = BuildFlowGraphCardBody();
-            CreateMovableCard(
-                "card_graph",
-                "PROCESS EXECUTION, REGISTRY, WEBSITE & TRIGGERED FLOW GRAPH",
-                WidgetTheme.BrushCrimson,
-                graphContent,
-                zoomControls,
-                0, 0, 1360, 260, 460, 165, 11);
-
-            // Card 2: Process Lineage & Executable Identity
-            UIElement lineageContent = BuildLineageCardBody();
-            CreateMovableCard(
-                "card_lineage",
-                "PROCESS LINEAGE & EXECUTABLE IDENTITY",
-                WidgetTheme.BrushAmber,
-                lineageContent,
-                null,
-                0, 268, 675, 134, 350, 110, 12);
-
-            // Card 3: Installation Provenance, Service & Web Attribution
-            UIElement provContent = BuildProvenanceCardBody();
-            CreateMovableCard(
-                "card_provenance",
-                "INSTALL PROVENANCE, SERVICE & WEBSITE ATTRIBUTION",
-                WidgetTheme.BrushCyan,
-                provContent,
-                null,
-                685, 268, 675, 134, 350, 110, 13);
-
-            // Card 4: Matched Registry Locations
-            UIElement regContent = BuildRegistryCardBody();
-            CreateMovableCard(
-                "card_registry",
-                "REGISTRY PERSISTENCE & UNINSTALL",
-                WidgetTheme.BrushEmerald,
-                regContent,
-                null,
-                0, 410, 410, 134, 300, 104, 14);
-
-            // Card 5: Process & Executable Run History (Zero Empty Columns)
-            UIElement histContent = BuildHistoryCardBody();
-            CreateMovableCard(
-                "card_history",
-                "PROCESS & EXECUTABLE RUN HISTORY",
-                WidgetTheme.BrushGentleOrange,
-                histContent,
-                null,
-                418, 410, 410, 134, 300, 104, 15);
-
-            // Card 6: Browser URL History, Ad ID & Page Frame Attribution Log
-            UIElement urlHistContent = BuildBrowserUrlHistoryCardBody();
-            CreateMovableCard(
-                "card_browser_urls",
-                "BROWSER URL HISTORY, AD ID & PAGE FRAME LOG",
-                WidgetTheme.BrushCyan,
-                urlHistContent,
-                null,
-                836, 410, 524, 134, 320, 104, 16);
-
-            _workspaceScroll.Content = _workspaceCanvas;
-            SetRow(_workspaceScroll, 1);
-            Children.Add(_workspaceScroll);
-        }
-
-        private StackPanel BuildGraphZoomHeaderControls()
-        {
-            StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
-
-            Button zoomOutBtn = WidgetTheme.MakeTacticalButton("−", WidgetTheme.BrushCyan, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 0, 7, 1));
-            zoomOutBtn.MinHeight = 20;
-            zoomOutBtn.Margin = new Thickness(0, 0, 3, 0);
-            zoomOutBtn.ToolTip = "Decrease chart size (Zoom Out)";
-            zoomOutBtn.Click += delegate { AdjustGraphZoom(_zoomFactor - 0.14); };
-
-            _zoomReadoutBtn = WidgetTheme.MakeTacticalButton("100%", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushInputBg, WidgetTheme.BrushBorder, new Thickness(6, 0, 6, 1));
-            _zoomReadoutBtn.MinHeight = 20;
-            _zoomReadoutBtn.Margin = new Thickness(0, 0, 3, 0);
-            _zoomReadoutBtn.ToolTip = "Reset chart zoom to 100%";
-            _zoomReadoutBtn.Click += delegate { AdjustGraphZoom(1.0); };
-
-            Button zoomInBtn = WidgetTheme.MakeTacticalButton("+", WidgetTheme.BrushCyan, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 0, 7, 1));
-            zoomInBtn.MinHeight = 20;
-            zoomInBtn.Margin = new Thickness(0, 0, 4, 0);
-            zoomInBtn.ToolTip = "Increase chart size (Zoom In)";
-            zoomInBtn.Click += delegate { AdjustGraphZoom(_zoomFactor + 0.14); };
-
-            Button fitBtn = WidgetTheme.MakeTacticalButton("Fit", WidgetTheme.BrushEmerald, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(6, 0, 6, 1));
-            fitBtn.MinHeight = 20;
-            fitBtn.Margin = new Thickness(0, 0, 4, 0);
-            fitBtn.ToolTip = "Compact spacing between endpoints & resize flow chart so 100% of visible data fits inside the card";
-            fitBtn.Click += delegate { CompactAndFitGraphToViewport(); };
-
-            Button savePhotoBtn = WidgetTheme.MakeTacticalButton("Save Photo", WidgetTheme.BrushAmber, WidgetTheme.BrushAmberDim, WidgetTheme.BrushAmber, new Thickness(8, 0, 8, 1));
-            savePhotoBtn.MinHeight = 20;
-            savePhotoBtn.ToolTip = "Screenshot / save the currently displayed Flow Graph as a photo (collapsed legs are hidden)";
-            savePhotoBtn.Click += delegate { SaveDisplayedFlowGraphPhotoInteractive(); };
-
-            sp.Children.Add(zoomOutBtn);
-            sp.Children.Add(_zoomReadoutBtn);
-            sp.Children.Add(zoomInBtn);
-            sp.Children.Add(fitBtn);
-            sp.Children.Add(savePhotoBtn);
-            return sp;
-        }
-
-        private void AdjustGraphZoom(double nextZoom)
-        {
-            _zoomFactor = WidgetTheme.ClampSafe(Math.Round(nextZoom, 2), 0.20, 2.50);
-            if (_graphScale != null)
-            {
-                _graphScale.ScaleX = _zoomFactor;
-                _graphScale.ScaleY = _zoomFactor;
-            }
-            if (_zoomReadoutBtn != null)
-            {
-                int pct = (int)Math.Round(_zoomFactor * 100.0);
-                Button fresh = WidgetTheme.MakeTacticalButton(pct + "%", _zoomReadoutBtn.Foreground, _zoomReadoutBtn.Background, _zoomReadoutBtn.BorderBrush, _zoomReadoutBtn.Padding);
-                _zoomReadoutBtn.Template = fresh.Template;
-            }
-            EnsureGraphSurfaceSpansFullViewport();
-        }
-
-        private void EnsureGraphSurfaceSpansFullViewport()
-        {
-            if (_graphSurface == null) return;
-            _graphSurface.Margin = new Thickness(0);
-
-            double maxRight = Math.Max(320.0, _graphContentWidth);
-            double maxBottom = Math.Max(120.0, _graphContentHeight);
-            foreach (KeyValuePair<string, Rect> kv in _liveNodeRects)
-            {
-                if (IsNodeHiddenByCollapse(kv.Key)) continue;
-                if (kv.Value.Right + 14.0 > maxRight) maxRight = kv.Value.Right + 14.0;
-                if (kv.Value.Bottom + 12.0 > maxBottom) maxBottom = kv.Value.Bottom + 12.0;
-            }
-
-            Size vp = GetGraphCardCleanViewport();
-            double minLogicalW = Math.Floor(Math.Max(340.0, (vp.Width - 16.0) / Math.Max(0.20, _zoomFactor)));
-            double minLogicalH = Math.Floor(Math.Max(110.0, (vp.Height - 16.0) / Math.Max(0.20, _zoomFactor)));
-
-            double finalW = Math.Max(minLogicalW, Math.Ceiling(maxRight));
-            double finalH = Math.Max(minLogicalH, Math.Ceiling(maxBottom));
-
-            _graphSurface.Width = finalW;
-            _graphSurface.Height = finalH;
-            if (_nodeLayer != null)
-            {
-                _nodeLayer.Width = finalW;
-                _nodeLayer.Height = finalH;
-            }
-            if (_edgeLayer != null)
-            {
-                _edgeLayer.Width = finalW;
-                _edgeLayer.Height = finalH;
-            }
-        }
-
-        private Size GetGraphCardCleanViewport()
-        {
-            CardInstance gCard;
-            if (_cardMap.TryGetValue("card_graph", out gCard) && gCard.Outer != null)
-            {
-                double cardW = gCard.Outer.ActualWidth > 100 ? gCard.Outer.ActualWidth : gCard.Width;
-                double cardH = gCard.Outer.ActualHeight > 80 ? gCard.Outer.ActualHeight : gCard.Height;
-                return new Size(
-                    Math.Max(340.0, cardW - 18.0),
-                    Math.Max(110.0, cardH - 68.0));
-            }
-            if (_graphScroll != null)
-            {
-                _graphScroll.UpdateLayout();
-                return new Size(
-                    Math.Max(340.0, _graphScroll.ActualWidth - 10.0),
-                    Math.Max(110.0, _graphScroll.ActualHeight - 10.0));
-            }
-            return new Size(1000.0, 200.0);
-        }
-
-        public void CompactAndFitGraphToViewport()
-        {
-            if (_currentReport == null || _currentReport.GraphNodes == null || _currentReport.GraphNodes.Count == 0)
-            {
-                FitGraphToCardViewport();
-                return;
-            }
-
-            Size vp = GetGraphCardCleanViewport();
-            double targetLogicalW = Math.Max(980.0, vp.Width * 1.25);
-            ApplyGraphNodeLayout(_currentReport, true, targetLogicalW, vp.Width);
-            FitGraphToCardViewport();
-        }
-
-        private void FitGraphToCardViewport()
-        {
-            if (_graphScroll == null || _graphSurface == null)
-                return;
-
-            Size vp = GetGraphCardCleanViewport();
-            double contentW = Math.Max(200.0, _graphContentWidth);
-            double contentH = Math.Max(100.0, _graphContentHeight);
-
-            double sx = (vp.Width - 16.0) / contentW;
-            double sy = (vp.Height - 16.0) / contentH;
-            double best = WidgetTheme.ClampSafe(Math.Min(sx, sy), 0.22, 1.25);
-
-            // Compute full logical canvas size covering 100% of the visible graph area (zero left/right invisible walls!)
-            double fullLogicalW = Math.Max(contentW, Math.Floor((vp.Width - 16.0) / best));
-
-            // Center visible nodes directly in Canvas X coordinates (NEVER via Margin, so left & right space remain 100% draggable!)
-            if (_liveNodeRects.Count > 0)
-            {
-                double minX = double.MaxValue;
-                double maxX = 0.0;
-                int visibleCount = 0;
-                foreach (KeyValuePair<string, Rect> kv in _liveNodeRects)
+                if (_isDockVisible && _dockColDef.ActualWidth >= MinDockWidth)
                 {
-                    if (IsNodeHiddenByCollapse(kv.Key)) continue;
-                    visibleCount++;
-                    if (kv.Value.Left < minX) minX = kv.Value.Left;
-                    if (kv.Value.Right > maxX) maxX = kv.Value.Right;
+                    _savedDockWidth = Math.Round(_dockColDef.ActualWidth);
+                    SavePersistedDockPreferences();
                 }
-                if (visibleCount > 0)
+                if (_camera != null && _camera.AutoFit)
                 {
-                    double spanW = Math.Max(10.0, maxX - minX);
-                    double desiredLeft = Math.Max(10.0, Math.Floor((fullLogicalW - spanW) * 0.5));
-                    double deltaX = desiredLeft - minX;
-                    if (Math.Abs(deltaX) >= 2.0)
+                    _camera.FitToBounds(true);
+                }
+            };
+            SetColumn(_dockSplitter, 1);
+            _splitGrid.Children.Add(_dockSplitter);
+
+            _dockHostBorder = BuildRightAnalyticsAndDossierDock();
+            SetColumn(_dockHostBorder, 2);
+            _splitGrid.Children.Add(_dockHostBorder);
+
+            SetRow(_splitGrid, 1);
+            Children.Add(_splitGrid);
+        }
+
+        private static GridSplitter BuildTacticalGridSplitter()
+        {
+            GridSplitter gs = new GridSplitter
+            {
+                Width = 8,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                ShowsPreview = false,
+                Background = Brushes.Transparent,
+                Cursor = Cursors.SizeWE,
+                ToolTip = "Drag left or right to resize the Flow Map vs. Graphs & Dossier Dock"
+            };
+
+            FrameworkElementFactory root = new FrameworkElementFactory(typeof(Grid));
+            root.SetValue(Panel.BackgroundProperty, Brushes.Transparent);
+
+            FrameworkElementFactory pill = new FrameworkElementFactory(typeof(Border));
+            pill.Name = "GripBar";
+            pill.SetValue(FrameworkElement.WidthProperty, 2.0);
+            pill.SetValue(FrameworkElement.HeightProperty, 46.0);
+            pill.SetValue(Border.CornerRadiusProperty, new CornerRadius(1));
+            pill.SetValue(Border.BackgroundProperty, WidgetTheme.BrushBorderBright);
+            pill.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            pill.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            root.AppendChild(pill);
+
+            ControlTemplate tmpl = new ControlTemplate(typeof(GridSplitter));
+            tmpl.VisualTree = root;
+
+            Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, WidgetTheme.BrushEmerald, "GripBar"));
+            hover.Setters.Add(new Setter(FrameworkElement.HeightProperty, 72.0, "GripBar"));
+            tmpl.Triggers.Add(hover);
+
+            gs.Template = tmpl;
+            return gs;
+        }
+
+        public void ToggleRightDock()
+        {
+            SetRightDockVisible(!_isDockVisible);
+        }
+
+        public void SetRightDockVisible(bool visible)
+        {
+            if (_isDockVisible == visible) return;
+            if (!_isDockVisible)
+            {
+                _isDockVisible = true;
+                double w = WidgetTheme.ClampSafe(_savedDockWidth, MinDockWidth, 720.0);
+                _dockColDef.MinWidth = MinDockWidth;
+                _dockColDef.Width = new GridLength(w);
+                _dockSplitter.Visibility = Visibility.Visible;
+                _dockHostBorder.Visibility = Visibility.Visible;
+
+                Button onStyle = WidgetTheme.MakeTacticalButton("⇥ Dossier", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(8, 3, 8, 3));
+                _toggleDockBtn.Template = onStyle.Template;
+                _toggleDockBtn.Foreground = WidgetTheme.BrushCyan;
+            }
+            else
+            {
+                if (_dockColDef.ActualWidth >= MinDockWidth)
+                {
+                    _savedDockWidth = Math.Round(_dockColDef.ActualWidth);
+                }
+                _isDockVisible = false;
+                _dockColDef.MinWidth = 0.0;
+                _dockColDef.Width = new GridLength(0.0);
+                _dockSplitter.Visibility = Visibility.Collapsed;
+                _dockHostBorder.Visibility = Visibility.Collapsed;
+
+                Button offStyle = WidgetTheme.MakeTacticalButton("⇤ Dossier", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 3, 8, 3));
+                _toggleDockBtn.Template = offStyle.Template;
+                _toggleDockBtn.Foreground = WidgetTheme.BrushTextSecondary;
+            }
+
+            SavePersistedDockPreferences();
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            {
+                if (_camera != null && _camera.AutoFit)
+                {
+                    _camera.FitToBounds(true);
+                }
+            }));
+        }
+
+        private void LoadPersistedDockPreferences()
+        {
+            List<ForensicCardPlacement> saved = ForensicsLayoutStore.Load(_customLayoutPath);
+            if (saved == null) return;
+            for (int i = 0; i < saved.Count; i++)
+            {
+                ForensicCardPlacement p = saved[i];
+                if (p != null && string.Equals(p.CardId, "split_dock_state", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (p.Width >= MinDockWidth && p.Width <= 800.0)
                     {
-                        List<string> ids = new List<string>(_liveNodeRects.Keys);
-                        for (int i = 0; i < ids.Count; i++)
+                        _savedDockWidth = Math.Round(p.Width);
+                        if (_isDockVisible)
                         {
-                            Rect r = _liveNodeRects[ids[i]];
-                            SetGraphNodePosition(ids[i], new Rect(Math.Max(6.0, Math.Round(r.Left + deltaX)), r.Top, r.Width, r.Height));
-                        }
-                        if (_currentReport != null)
-                        {
-                            RedrawGraphEdges(_currentReport);
+                            _dockColDef.Width = new GridLength(_savedDockWidth);
                         }
                     }
+                    bool wantVisible = p.ZIndex != 0;
+                    if (!wantVisible)
+                    {
+                        SetRightDockVisible(false);
+                    }
+                    break;
                 }
             }
-
-            AdjustGraphZoom(best);
-            _graphScroll.ScrollToHorizontalOffset(0);
-            _graphScroll.ScrollToVerticalOffset(0);
         }
 
-        private UIElement BuildFlowGraphCardBody()
+        private void SavePersistedDockPreferences()
         {
-            Grid host = new Grid { Background = WidgetTheme.BrushInputBg };
-            host.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            host.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            _graphScale = new ScaleTransform(1.0, 1.0);
-            _edgeLayer = new Canvas { IsHitTestVisible = false };
-            _nodeLayer = new Canvas();
-            Panel.SetZIndex(_edgeLayer, 0);
-            Panel.SetZIndex(_nodeLayer, 10);
-
-            _graphSurface = new Canvas
+            if (string.IsNullOrEmpty(_customLayoutPath)) return;
+            List<ForensicCardPlacement> list = new List<ForensicCardPlacement>
             {
-                Width = 1080,
-                Height = 210,
-                Background = Brushes.Transparent,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Top,
-                LayoutTransform = _graphScale
-            };
-            _graphSurface.Children.Add(_edgeLayer);
-            _graphSurface.Children.Add(_nodeLayer);
-
-            _graphScroll = new ScrollViewer
-            {
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Background = Brushes.Transparent,
-                Padding = new Thickness(4),
-                Content = _graphSurface
-            };
-
-            // Mouse-wheel zoom (+ / −) & click-drag panning on empty graph background
-            _graphScroll.PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e)
-            {
-                if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 || _graphScroll.ComputedVerticalScrollBarVisibility != Visibility.Visible)
+                new ForensicCardPlacement
                 {
-                    e.Handled = true;
-                    AdjustGraphZoom(_zoomFactor + (e.Delta > 0 ? 0.12 : -0.12));
+                    CardId = "split_dock_state",
+                    X = 0,
+                    Y = 0,
+                    Width = _savedDockWidth,
+                    Height = 0,
+                    ZIndex = _isDockVisible ? 1 : 0
                 }
             };
-            _graphScroll.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            ForensicsLayoutStore.Save(list, _customLayoutPath);
+        }
+
+        // =========================================================================
+        // LEFT COLUMN: FULL-HEIGHT FLOW MAP CARD + CAMERA + CONTEXTUAL MULTI-SELECT BAR
+        // =========================================================================
+        private Border BuildFullHeightFlowMapCard()
+        {
+            Border outer = new Border
             {
-                if (e.OriginalSource == _graphSurface || e.OriginalSource == _nodeLayer || e.OriginalSource == _graphScroll)
-                {
-                    _isPanningGraph = true;
-                    _panStartMouse = e.GetPosition(_graphScroll);
-                    _panStartHOff = _graphScroll.HorizontalOffset;
-                    _panStartVOff = _graphScroll.VerticalOffset;
-                    _graphScroll.CaptureMouse();
-                    _graphScroll.Cursor = Cursors.Hand;
-                }
-            };
-            _graphScroll.MouseMove += delegate(object s, MouseEventArgs e)
-            {
-                if (!_isPanningGraph) return;
-                Point cur = e.GetPosition(_graphScroll);
-                _graphScroll.ScrollToHorizontalOffset(_panStartHOff - (cur.X - _panStartMouse.X));
-                _graphScroll.ScrollToVerticalOffset(_panStartVOff - (cur.Y - _panStartMouse.Y));
-            };
-            _graphScroll.MouseLeftButtonUp += delegate
-            {
-                if (_isPanningGraph)
-                {
-                    _isPanningGraph = false;
-                    _graphScroll.ReleaseMouseCapture();
-                    _graphScroll.Cursor = Cursors.Arrow;
-                }
+                Background = WidgetTheme.BrushCardBg,
+                BorderBrush = WidgetTheme.BrushBorderBright,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                ClipToBounds = true
             };
 
-            SetRow(_graphScroll, 0);
-            host.Children.Add(_graphScroll);
+            Grid cardGrid = new Grid();
+            cardGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            cardGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
+            // Header Bar
+            Border hdrBorder = new Border
+            {
+                Background = WidgetTheme.BrushHeaderBg,
+                BorderBrush = WidgetTheme.BrushCrimson,
+                BorderThickness = new Thickness(3, 0, 0, 1),
+                Padding = new Thickness(9, 4, 8, 4),
+                MinHeight = 30
+            };
+
+            Grid hdrGrid = new Grid();
+            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel viewPills = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            AddViewpointButton(viewPills, ViewTieredFlow, "⇄ Tiered Flow", "Left-to-right causal columns (Parent PPID -> Process -> Host/Web Artifacts -> Ad Frames -> Network Destinations)");
+            AddViewpointButton(viewPills, ViewWaterfall, "⇣ Waterfall", "Top-to-bottom causal execution & web/endpoint escalation tree");
+            AddViewpointButton(viewPills, ViewHostCoreOrbit, "◎ Host Core Orbit", "Concentric security perimeter rings orbiting the Investigated Process core");
+            SetColumn(viewPills, 0);
+            hdrGrid.Children.Add(viewPills);
+
+            _mapHeaderTitle = WidgetTheme.MakeSingleLineText(
+                "FLOW · TIERED",
+                10.2,
+                FontWeights.Bold,
+                WidgetTheme.BrushCrimsonBright,
+                WidgetTheme.FontMono);
+            _mapHeaderTitle.VerticalAlignment = VerticalAlignment.Center;
+            _mapHeaderTitle.Margin = new Thickness(0, 0, 6, 0);
+            SetColumn(_mapHeaderTitle, 1);
+            hdrGrid.Children.Add(_mapHeaderTitle);
+
+            // Map Camera, Reset & Pop-out Controls
+            StackPanel camBar = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            _marqueeToggleBtn = WidgetTheme.MakeTacticalButton("⬚ Select", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            _marqueeToggleBtn.MinHeight = 22;
+            _marqueeToggleBtn.Margin = new Thickness(0, 0, 4, 0);
+            _marqueeToggleBtn.ToolTip = "Toggle rubber-band marquee multi-card selection (or hold Shift + Left-Drag anytime)";
+            _marqueeToggleBtn.Click += delegate { ToggleMarqueeSelectMode(); };
+            camBar.Children.Add(_marqueeToggleBtn);
+
+            Button expandAllBtn = WidgetTheme.MakeTacticalButton("Expand All", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            expandAllBtn.MinHeight = 22;
+            expandAllBtn.Margin = new Thickness(0, 0, 4, 0);
+            expandAllBtn.ToolTip = "Expand all tucked branches across the Flow Map";
+            expandAllBtn.Click += delegate
+            {
+                if (_collapsedNodeIds.Count > 0 || _collapsedIsolatedIds.Count > 0)
+                {
+                    _collapsedNodeIds.Clear();
+                    _collapsedIsolatedIds.Clear();
+                    SyncCollapsedGraphVisibility();
+                }
+            };
+            camBar.Children.Add(expandAllBtn);
+
+            Button resetDefaultBtn = WidgetTheme.MakeTacticalButton("↺ Reset Default", WidgetTheme.BrushAmberBright, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            resetDefaultBtn.MinHeight = 22;
+            resetDefaultBtn.Margin = new Thickness(0, 0, 4, 0);
+            resetDefaultBtn.ToolTip = "Reset Flow Map to default Tiered Flow view, expand all folded cards, and restore default card sizes & positions";
+            resetDefaultBtn.Click += delegate { ResetMapToDefault(); };
+            camBar.Children.Add(resetDefaultBtn);
+
+            Button fitBtn = WidgetTheme.MakeTacticalButton("Fit", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(8, 2, 8, 2));
+            fitBtn.MinHeight = 22;
+            fitBtn.Margin = new Thickness(0, 0, 4, 0);
+            fitBtn.ToolTip = "Smoothly fit and center all visible Flow Map cards (F or double-click background)";
+            fitBtn.Click += delegate { _camera.FitToBounds(true); };
+            camBar.Children.Add(fitBtn);
+
+            Button zoomOutBtn = WidgetTheme.MakeTacticalButton("−", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            zoomOutBtn.MinHeight = 22;
+            zoomOutBtn.Margin = new Thickness(0, 0, 3, 0);
+            zoomOutBtn.ToolTip = "Step zoom out 10% (-)";
+            zoomOutBtn.Click += delegate { _camera.StepZoomPercent(-10, true); };
+            camBar.Children.Add(zoomOutBtn);
+
+            _zoomReadoutBtn = WidgetTheme.MakeTacticalButton("100%", WidgetTheme.BrushCyan, WidgetTheme.BrushInputBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            _zoomReadoutBtn.MinHeight = 22;
+            _zoomReadoutBtn.Margin = new Thickness(0, 0, 3, 0);
+            _zoomReadoutBtn.ToolTip = "Click to smoothly reset zoom to 100% (0)";
+            _zoomReadoutBtn.Click += delegate { _camera.ResetZoomTo100(true); };
+            camBar.Children.Add(_zoomReadoutBtn);
+
+            Button zoomInBtn = WidgetTheme.MakeTacticalButton("+", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            zoomInBtn.MinHeight = 22;
+            zoomInBtn.Margin = new Thickness(0, 0, 4, 0);
+            zoomInBtn.ToolTip = "Step zoom in 10% (+)";
+            zoomInBtn.Click += delegate { _camera.StepZoomPercent(10, true); };
+            camBar.Children.Add(zoomInBtn);
+
+            Button savePhotoBtn = WidgetTheme.MakeTacticalButton("Save Photo", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
+            savePhotoBtn.MinHeight = 22;
+            savePhotoBtn.Margin = new Thickness(0, 0, 4, 0);
+            savePhotoBtn.ToolTip = "Export a crisp PNG/JPEG snapshot of the currently visible Flow Map";
+            savePhotoBtn.Click += delegate { SaveDisplayedFlowGraphPhotoInteractive(); };
+            camBar.Children.Add(savePhotoBtn);
+
+            Button popoutBtn = WidgetTheme.MakeTacticalButton("⧉ Full Screen", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(8, 2, 8, 2));
+            popoutBtn.MinHeight = 22;
+            popoutBtn.ToolTip = "Open a dedicated live-updating Flow Map window for fullscreen or secondary-monitor SOC viewing";
+            popoutBtn.Click += delegate { OpenPopoutMapWindow(); };
+            camBar.Children.Add(popoutBtn);
+
+            SetColumn(camBar, 2);
+            hdrGrid.Children.Add(camBar);
+            hdrBorder.Child = hdrGrid;
+            SetRow(hdrBorder, 0);
+            cardGrid.Children.Add(hdrBorder);
+            SyncViewpointButtonsVisual();
+
+            // Viewport Stage + Floating Multi-Select Bar
+            _camera = new MapViewportCamera(
+                ComputeVisibleWorldBounds,
+                OnMarqueeSelectionCompleted,
+                OnEmptyCanvasClicked,
+                delegate { _camera.FitToBounds(true); });
+            _camera.BindZoomReadoutButton(_zoomReadoutBtn);
+
+            Grid stageContainer = new Grid();
+            stageContainer.Children.Add(_camera.ViewportHost);
+
+            _selectionBarBorder = BuildContextualSelectionBar();
+            stageContainer.Children.Add(_selectionBarBorder);
+
+            SetRow(stageContainer, 1);
+            cardGrid.Children.Add(stageContainer);
+
+            // Explicit Color Swatch Legend Footer
             Border legendStrip = new Border
             {
                 Background = WidgetTheme.BrushHeaderBg,
                 BorderBrush = WidgetTheme.BrushBorder,
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(10, 3, 10, 3)
+                Padding = new Thickness(9, 4, 9, 4)
             };
             Grid legGrid = new Grid();
-            legGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             legGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            legGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            StackPanel dots = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            dots.Children.Add(MakeLegendSwatch(Color.FromRgb(217, 119, 6), "Source / Parent"));
-            dots.Children.Add(MakeLegendSwatch(Color.FromRgb(225, 29, 72), "Investigated Process"));
-            dots.Children.Add(MakeLegendSwatch(Color.FromRgb(16, 185, 129), "Website Visited"));
-            dots.Children.Add(MakeLegendSwatch(Color.FromRgb(234, 179, 8), "Ad / Iframe"));
-            dots.Children.Add(MakeLegendSwatch(Color.FromRgb(139, 92, 246), "Registry"));
-            dots.Children.Add(MakeLegendSwatch(Color.FromRgb(234, 88, 12), "Child Binary"));
-            dots.Children.Add(MakeLegendSwatch(Color.FromRgb(56, 189, 248), "Endpoint / Blocked"));
-            SetColumn(dots, 0);
-            legGrid.Children.Add(dots);
+            WrapPanel swatches = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(245, 158, 11), "Source / Parent"));
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(225, 29, 72), "Investigated Process"));
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(16, 185, 129), "Website Visited"));
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(234, 179, 8), "Ad / Iframe"));
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(139, 92, 246), "Registry"));
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(234, 88, 12), "Child Binary"));
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(244, 63, 94), "Blocked"));
+            swatches.Children.Add(MakeLegendSwatch(Color.FromRgb(56, 189, 248), "Allowed / FVEY"));
+            SetColumn(swatches, 0);
+            legGrid.Children.Add(swatches);
 
             _graphSubtitleBadge = WidgetTheme.MakeSingleLineText(
-                "Click card for details · [−] collapses leg (Right-click parent to expand) · Drag edges to resize · Save Photo",
-                10.0, FontWeights.Normal, WidgetTheme.BrushTextMuted, WidgetTheme.FontMono);
+                "Click to select/inspect · Ctrl+Click / Shift+Drag multi-select · [−] tucks into [+] port",
+                9.8,
+                FontWeights.Normal,
+                WidgetTheme.BrushTextMuted,
+                WidgetTheme.FontMono);
             _graphSubtitleBadge.HorizontalAlignment = HorizontalAlignment.Right;
+            _graphSubtitleBadge.Margin = new Thickness(8, 0, 0, 0);
             SetColumn(_graphSubtitleBadge, 1);
             legGrid.Children.Add(_graphSubtitleBadge);
 
             legendStrip.Child = legGrid;
-            SetRow(legendStrip, 1);
-            host.Children.Add(legendStrip);
+            SetRow(legendStrip, 2);
+            cardGrid.Children.Add(legendStrip);
 
             RenderPlaceholderGraph();
-            return host;
+            outer.Child = cardGrid;
+            return outer;
         }
 
-        private static StackPanel MakeLegendSwatch(Color c, string label)
+        private Border BuildContextualSelectionBar()
         {
-            StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 11, 0), VerticalAlignment = VerticalAlignment.Center };
-            SolidColorBrush br = new SolidColorBrush(c);
-            br.Freeze();
-            sp.Children.Add(new Border
+            Border bar = new Border
             {
-                Width = 10,
-                Height = 10,
-                CornerRadius = new CornerRadius(3),
-                Background = br,
-                Margin = new Thickness(0, 0, 4, 0),
+                Background = FrozenAlphaBrush(236, 11, 17, 27),
+                BorderBrush = BrushGoldSelect,
+                BorderThickness = new Thickness(1.4),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(0, 8, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Visibility = Visibility.Collapsed
+            };
+            Panel.SetZIndex(bar, 140);
+
+            StackPanel row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center
-            });
-            sp.Children.Add(WidgetTheme.MakeSingleLineText(label, 9.9, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi));
+            };
+
+            _selectionCountText = WidgetTheme.MakeSingleLineText("1 selected", 10.6, FontWeights.Bold, BrushGoldSelect, WidgetTheme.FontMono);
+            _selectionCountText.Margin = new Thickness(2, 0, 8, 0);
+            row.Children.Add(_selectionCountText);
+
+            _isolateSelectionBtn = WidgetTheme.MakeTacticalButton("Isolate", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(7, 2, 7, 2));
+            _isolateSelectionBtn.MinHeight = 22;
+            _isolateSelectionBtn.Margin = new Thickness(0, 0, 4, 0);
+            _isolateSelectionBtn.ToolTip = "Dim unrelated nodes and edges so the selected causal path stands out";
+            _isolateSelectionBtn.Click += delegate
+            {
+                _isolateSelectedSubgraph = !_isolateSelectedSubgraph;
+                UpdateSelectionVisuals();
+            };
+            row.Children.Add(_isolateSelectionBtn);
+
+            Button inspectBtn = WidgetTheme.MakeTacticalButton("Inspect", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(7, 2, 7, 2));
+            inspectBtn.MinHeight = 22;
+            inspectBtn.Margin = new Thickness(0, 0, 4, 0);
+            inspectBtn.ToolTip = "Open full forensic card dossier (Copy & Screenshot)";
+            inspectBtn.Click += delegate
+            {
+                InspectPrimarySelectedNode();
+            };
+            row.Children.Add(inspectBtn);
+
+            _alignRowBtn = WidgetTheme.MakeTacticalButton("Align Row", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            _alignRowBtn.MinHeight = 22;
+            _alignRowBtn.Margin = new Thickness(0, 0, 4, 0);
+            _alignRowBtn.ToolTip = "Align all selected cards cleanly along a horizontal row";
+            _alignRowBtn.Click += delegate { AlignSelectedNodesRow(); };
+            row.Children.Add(_alignRowBtn);
+
+            _alignColBtn = WidgetTheme.MakeTacticalButton("Align Col", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            _alignColBtn.MinHeight = 22;
+            _alignColBtn.Margin = new Thickness(0, 0, 4, 0);
+            _alignColBtn.ToolTip = "Align all selected cards cleanly along a vertical column";
+            _alignColBtn.Click += delegate { AlignSelectedNodesColumn(); };
+            row.Children.Add(_alignColBtn);
+
+            Button collapseSelBtn = WidgetTheme.MakeTacticalButton("Collapse", WidgetTheme.BrushAmberBright, WidgetTheme.BrushAmberDim, WidgetTheme.BrushAmber, new Thickness(7, 2, 7, 2));
+            collapseSelBtn.MinHeight = 22;
+            collapseSelBtn.Margin = new Thickness(0, 0, 4, 0);
+            collapseSelBtn.ToolTip = "Collapse selected card legs into their parent [+] ports";
+            collapseSelBtn.Click += delegate { CollapseSelectedNodes(); };
+            row.Children.Add(collapseSelBtn);
+
+            Button clearSelBtn = WidgetTheme.MakeTacticalButton("✕", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(6, 2, 6, 2));
+            clearSelBtn.MinHeight = 22;
+            clearSelBtn.ToolTip = "Clear selection & exit Isolate focus (Esc)";
+            clearSelBtn.Click += delegate { ClearNodeSelection(); };
+            row.Children.Add(clearSelBtn);
+
+            bar.Child = row;
+            return bar;
+        }
+
+        private void ToggleMarqueeSelectMode()
+        {
+            if (_camera == null) return;
+            _camera.MarqueeModeEnabled = !_camera.MarqueeModeEnabled;
+            if (_camera.MarqueeModeEnabled)
+            {
+                Button activeStyle = WidgetTheme.MakeTacticalButton("⬚ Select", BrushGoldSelect, FrozenAlphaBrush(42, 250, 204, 21), BrushGoldSelect, new Thickness(8, 2, 8, 2));
+                _marqueeToggleBtn.Template = activeStyle.Template;
+                _marqueeToggleBtn.Foreground = BrushGoldSelect;
+            }
+            else
+            {
+                Button normalStyle = WidgetTheme.MakeTacticalButton("⬚ Select", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(8, 2, 8, 2));
+                _marqueeToggleBtn.Template = normalStyle.Template;
+                _marqueeToggleBtn.Foreground = WidgetTheme.BrushTextSecondary;
+            }
+        }
+
+        private void OnMarqueeSelectionCompleted(Rect worldRect, bool additive)
+        {
+            if (!additive)
+            {
+                _selectedNodeIds.Clear();
+                _primarySelectedNodeId = null;
+            }
+
+            foreach (KeyValuePair<string, Rect> kv in _liveNodeRects)
+            {
+                if (IsNodeHiddenByCollapse(kv.Key)) continue;
+                if (worldRect.IntersectsWith(kv.Value))
+                {
+                    _selectedNodeIds.Add(kv.Key);
+                    if (string.IsNullOrEmpty(_primarySelectedNodeId))
+                    {
+                        _primarySelectedNodeId = kv.Key;
+                    }
+                }
+            }
+            UpdateSelectionVisuals();
+        }
+
+        private void OnEmptyCanvasClicked()
+        {
+            if (_selectedNodeIds.Count > 0 || _isolateSelectedSubgraph)
+            {
+                ClearNodeSelection();
+            }
+        }
+
+        private void ClearNodeSelection()
+        {
+            _selectedNodeIds.Clear();
+            _primarySelectedNodeId = null;
+            _isolateSelectedSubgraph = false;
+            UpdateSelectionVisuals();
+        }
+
+        private void InspectPrimarySelectedNode()
+        {
+            string targetId = _primarySelectedNodeId;
+            if (string.IsNullOrEmpty(targetId))
+            {
+                foreach (string id in _selectedNodeIds)
+                {
+                    targetId = id;
+                    break;
+                }
+            }
+            if (!string.IsNullOrEmpty(targetId))
+            {
+                OpenNodeDetailShowcase(targetId);
+            }
+        }
+
+        private void AlignSelectedNodesRow()
+        {
+            if (_selectedNodeIds.Count < 2) return;
+            _camera.AutoFit = false;
+
+            double targetY = double.MaxValue;
+            List<string> ids = new List<string>(_selectedNodeIds);
+            for (int i = 0; i < ids.Count; i++)
+            {
+                Rect r;
+                if (_liveNodeRects.TryGetValue(ids[i], out r) && !IsNodeHiddenByCollapse(ids[i]))
+                {
+                    if (r.Top < targetY) targetY = r.Top;
+                }
+            }
+            if (targetY == double.MaxValue) return;
+
+            for (int i = 0; i < ids.Count; i++)
+            {
+                Rect r;
+                if (_liveNodeRects.TryGetValue(ids[i], out r) && !IsNodeHiddenByCollapse(ids[i]))
+                {
+                    Rect next = new Rect(r.Left, Math.Round(targetY), r.Width, r.Height);
+                    SetGraphNodePosition(ids[i], next);
+                    SaveCustomPositionForActiveViewpoint(ids[i], new Point(next.Left, next.Top));
+                }
+            }
+            PositionAllPortPlusBadges();
+            RedrawGraphEdges(_currentReport);
+            if (_refreshPopoutGraphCallback != null) _refreshPopoutGraphCallback();
+        }
+
+        private void AlignSelectedNodesColumn()
+        {
+            if (_selectedNodeIds.Count < 2) return;
+            _camera.AutoFit = false;
+
+            double targetX = double.MaxValue;
+            List<string> ids = new List<string>(_selectedNodeIds);
+            for (int i = 0; i < ids.Count; i++)
+            {
+                Rect r;
+                if (_liveNodeRects.TryGetValue(ids[i], out r) && !IsNodeHiddenByCollapse(ids[i]))
+                {
+                    if (r.Left < targetX) targetX = r.Left;
+                }
+            }
+            if (targetX == double.MaxValue) return;
+
+            for (int i = 0; i < ids.Count; i++)
+            {
+                Rect r;
+                if (_liveNodeRects.TryGetValue(ids[i], out r) && !IsNodeHiddenByCollapse(ids[i]))
+                {
+                    Rect next = new Rect(Math.Round(targetX), r.Top, r.Width, r.Height);
+                    SetGraphNodePosition(ids[i], next);
+                    SaveCustomPositionForActiveViewpoint(ids[i], new Point(next.Left, next.Top));
+                }
+            }
+            PositionAllPortPlusBadges();
+            RedrawGraphEdges(_currentReport);
+            if (_refreshPopoutGraphCallback != null) _refreshPopoutGraphCallback();
+        }
+
+        private void CollapseSelectedNodes()
+        {
+            if (_selectedNodeIds.Count == 0) return;
+            List<string> copy = new List<string>(_selectedNodeIds);
+            ClearNodeSelection();
+            for (int i = 0; i < copy.Count; i++)
+            {
+                CollapseGraphNodeLeg(copy[i]);
+            }
+        }
+
+        private HashSet<string> BuildIsolatedConnectedNodeSet()
+        {
+            HashSet<string> focus = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string sel in _selectedNodeIds)
+            {
+                focus.Add(sel);
+                string cur = sel;
+                string parent;
+                int guard = 0;
+                while (guard++ < 64 && _nodeParentMap.TryGetValue(cur, out parent) && !string.IsNullOrEmpty(parent))
+                {
+                    focus.Add(parent);
+                    cur = parent;
+                }
+                AddDescendantsToSet(sel, focus);
+            }
+            if (_currentReport != null && _currentReport.GraphEdges != null)
+            {
+                for (int i = 0; i < _currentReport.GraphEdges.Count; i++)
+                {
+                    ForensicGraphEdge e = _currentReport.GraphEdges[i];
+                    if (e == null) continue;
+                    if (_selectedNodeIds.Contains(e.FromId)) focus.Add(e.ToId);
+                    if (_selectedNodeIds.Contains(e.ToId)) focus.Add(e.FromId);
+                }
+            }
+            return focus;
+        }
+
+        private void AddDescendantsToSet(string rootId, HashSet<string> target)
+        {
+            List<string> kids;
+            if (_nodeChildrenMap.TryGetValue(rootId, out kids))
+            {
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    if (target.Add(kids[i]))
+                    {
+                        AddDescendantsToSet(kids[i], target);
+                    }
+                }
+            }
+        }
+
+        private void UpdateSelectionVisuals()
+        {
+            int count = _selectedNodeIds.Count;
+            if (_selectionBarBorder != null)
+            {
+                if (count > 0)
+                {
+                    _selectionCountText.Text = count == 1 ? "1 selected" : (count + " selected");
+                    _alignRowBtn.Visibility = count >= 2 ? Visibility.Visible : Visibility.Collapsed;
+                    _alignColBtn.Visibility = count >= 2 ? Visibility.Visible : Visibility.Collapsed;
+                    Button isoStyle = _isolateSelectedSubgraph
+                        ? WidgetTheme.MakeTacticalButton("Isolate ●", BrushGoldSelect, FrozenAlphaBrush(44, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2))
+                        : WidgetTheme.MakeTacticalButton("Isolate", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(7, 2, 7, 2));
+                    _isolateSelectionBtn.Template = isoStyle.Template;
+                    _isolateSelectionBtn.Foreground = _isolateSelectedSubgraph ? BrushGoldSelect : WidgetTheme.BrushCyan;
+                    _selectionBarBorder.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    _isolateSelectedSubgraph = false;
+                    _selectionBarBorder.Visibility = Visibility.Collapsed;
+                }
+            }
+
+            HashSet<string> focusSet = (_isolateSelectedSubgraph && count > 0)
+                ? BuildIsolatedConnectedNodeSet()
+                : null;
+
+            foreach (KeyValuePair<string, Border> kv in _liveNodeBoxes)
+            {
+                string nid = kv.Key;
+                Border box = kv.Value;
+                bool isSel = _selectedNodeIds.Contains(nid);
+                if (isSel)
+                {
+                    box.BorderBrush = BrushGoldSelect;
+                    box.BorderThickness = new Thickness(2.4);
+                }
+                else
+                {
+                    Brush normB;
+                    if (_liveNodeNormalBorders.TryGetValue(nid, out normB))
+                    {
+                        box.BorderBrush = normB;
+                    }
+                    double normT;
+                    if (_liveNodeNormalThickness.TryGetValue(nid, out normT))
+                    {
+                        box.BorderThickness = new Thickness(normT);
+                    }
+                }
+
+                double op = (focusSet == null || focusSet.Contains(nid)) ? 1.0 : 0.22;
+                box.Opacity = op;
+                TextBlock callout;
+                if (_liveNodeCallouts.TryGetValue(nid, out callout))
+                {
+                    callout.Opacity = op;
+                }
+            }
+
+            if (_currentReport != null)
+            {
+                RedrawGraphEdges(_currentReport);
+            }
+        }
+
+        private Rect ComputeVisibleWorldBounds()
+        {
+            double minX = double.MaxValue;
+            double minY = double.MaxValue;
+            double maxX = double.MinValue;
+            double maxY = double.MinValue;
+            int count = 0;
+
+            foreach (KeyValuePair<string, Rect> kv in _liveNodeRects)
+            {
+                if (IsNodeHiddenByCollapse(kv.Key)) continue;
+                count++;
+                Rect r = kv.Value;
+                double topY = _liveNodeCallouts.ContainsKey(kv.Key) ? (r.Top - 16.0) : (r.Top - 4.0);
+                if (r.Left < minX) minX = r.Left;
+                if (topY < minY) minY = topY;
+                if (r.Right > maxX) maxX = r.Right;
+                if (r.Bottom + 12.0 > maxY) maxY = r.Bottom + 12.0;
+            }
+
+            foreach (KeyValuePair<string, PortPlusBadgeInfo> kv in _portPlusBadges)
+            {
+                PortPlusBadgeInfo p = kv.Value;
+                if (p != null && p.Pill != null && p.Pill.Visibility == Visibility.Visible)
+                {
+                    double px = Canvas.GetLeft(p.Pill);
+                    double py = Canvas.GetTop(p.Pill);
+                    if (!double.IsNaN(px) && !double.IsNaN(py) && count > 0)
+                    {
+                        if (px + 34.0 > maxX) maxX = px + 34.0;
+                        if (py + 26.0 > maxY) maxY = py + 26.0;
+                    }
+                }
+            }
+
+            if (_activeViewpoint == ViewHostCoreOrbit && count > 0)
+            {
+                minX = Math.Min(minX, 130.0);
+                minY = Math.Min(minY, 24.0);
+                maxX = Math.Max(maxX, 1390.0);
+                maxY = Math.Max(maxY, 1015.0);
+            }
+            else if (_activeViewpoint == ViewTieredFlow && count > 0)
+            {
+                minY = Math.Min(minY, 4.0);
+            }
+
+            if (count == 0 || minX >= maxX || minY >= maxY)
+            {
+                return new Rect(0, 0, 760, 220);
+            }
+            return new Rect(minX, minY, Math.Max(160.0, maxX - minX), Math.Max(80.0, maxY - minY));
+        }
+
+        // =========================================================================
+        // RIGHT COLUMN: SCROLLABLE CONTENT-FITTED GRAPHS & DOSSIER DOCK
+        // =========================================================================
+        private Border BuildRightAnalyticsAndDossierDock()
+        {
+            Border dockOuter = new Border
+            {
+                Background = Brushes.Transparent,
+                Padding = new Thickness(0)
+            };
+
+            ScrollViewer sv = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(0, 0, 3, 0)
+            };
+
+            StackPanel stack = new StackPanel
+            {
+                Orientation = Orientation.Vertical
+            };
+
+            // 1. Execution & Artifact Breakdown Chart Card (with explicit color-swatch legend)
+            stack.Children.Add(WrapDockCard(
+                "EXECUTION & ARTIFACT BREAKDOWN",
+                WidgetTheme.BrushEmerald,
+                BuildArtifactBreakdownChartBody()));
+
+            // 2. Process Lineage & Executable Identity
+            stack.Children.Add(WrapDockCard(
+                "PROCESS LINEAGE & EXECUTABLE IDENTITY",
+                WidgetTheme.BrushCyan,
+                BuildLineageCardBody()));
+
+            // 3. Install Provenance, Service & Website Attribution
+            stack.Children.Add(WrapDockCard(
+                "INSTALL PROVENANCE, SERVICE & WEB ATTRIBUTION",
+                WidgetTheme.BrushAmber,
+                BuildProvenanceCardBody()));
+
+            // 4. Browser URL History, Ad ID & Page Frame Log
+            stack.Children.Add(WrapDockCard(
+                "BROWSER URL HISTORY, AD ID & PAGE FRAME LOG",
+                WidgetTheme.BrushEmerald,
+                BuildBrowserUrlHistoryCardBody()));
+
+            // 5. Registry Persistence & Uninstall
+            stack.Children.Add(WrapDockCard(
+                "REGISTRY PERSISTENCE & UNINSTALL KEYS",
+                FrozenBrush(167, 139, 250),
+                BuildRegistryCardBody()));
+
+            // 6. Process & Executable Run History
+            stack.Children.Add(WrapDockCard(
+                "PROCESS & EXECUTABLE RUN HISTORY",
+                WidgetTheme.BrushGentleOrange,
+                BuildHistoryCardBody()));
+
+            sv.Content = stack;
+            dockOuter.Child = sv;
+            return dockOuter;
+        }
+
+        private static Border WrapDockCard(string title, Brush accent, UIElement body)
+        {
+            Border card = new Border
+            {
+                Background = WidgetTheme.BrushCardBg,
+                BorderBrush = WidgetTheme.BrushBorderBright,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                Margin = new Thickness(0, 0, 0, 8),
+                ClipToBounds = true
+            };
+
+            StackPanel sp = new StackPanel();
+
+            Border hdr = new Border
+            {
+                Background = WidgetTheme.BrushHeaderBg,
+                BorderBrush = accent,
+                BorderThickness = new Thickness(3, 0, 0, 1),
+                Padding = new Thickness(9, 4, 8, 4),
+                MinHeight = 27
+            };
+            hdr.Child = WidgetTheme.MakeSingleLineText(title, 10.3, FontWeights.Bold, accent, WidgetTheme.FontMono);
+            sp.Children.Add(hdr);
+
+            sp.Children.Add(body);
+            card.Child = sp;
+            return card;
+        }
+
+        private UIElement BuildArtifactBreakdownChartBody()
+        {
+            StackPanel sp = new StackPanel { Margin = new Thickness(10, 7, 10, 8) };
+
+            WrapPanel legend = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+            legend.Children.Add(MakeLegendSwatch(Color.FromRgb(56, 189, 248), "OS Runs"));
+            legend.Children.Add(MakeLegendSwatch(Color.FromRgb(245, 158, 11), "Network Flows"));
+            legend.Children.Add(MakeLegendSwatch(Color.FromRgb(16, 185, 129), "Web / Frames"));
+            legend.Children.Add(MakeLegendSwatch(Color.FromRgb(167, 139, 250), "Registry Keys"));
+            legend.Children.Add(MakeLegendSwatch(Color.FromRgb(244, 63, 94), "Run History"));
+            sp.Children.Add(legend);
+
+            _artifactSummaryBadge = WidgetTheme.MakeSingleLineText(
+                "Select a process to view execution & artifact telemetry bars.",
+                10.3,
+                FontWeights.SemiBold,
+                WidgetTheme.BrushTextSecondary,
+                WidgetTheme.FontUi);
+            _artifactSummaryBadge.Margin = new Thickness(0, 0, 0, 6);
+            sp.Children.Add(_artifactSummaryBadge);
+
+            _artifactBarsHost = new StackPanel();
+            sp.Children.Add(_artifactBarsHost);
             return sp;
+        }
+
+        private void RebuildArtifactBreakdownBars(ProcessForensicReport rep)
+        {
+            if (_artifactBarsHost == null) return;
+            _artifactBarsHost.Children.Clear();
+            if (rep == null)
+            {
+                return;
+            }
+
+            int runs = Math.Max(0, rep.RunCountTotal);
+            int flows = Math.Max(0, rep.NetworkSessionsLogged);
+            int urls = rep.BrowserUrlHistory != null ? rep.BrowserUrlHistory.Count : 0;
+            int regs = rep.RegistryEntries != null ? rep.RegistryEntries.Count : 0;
+            int hist = rep.ExecutionHistory != null ? rep.ExecutionHistory.Count : 0;
+            int nodes = rep.GraphNodes != null ? rep.GraphNodes.Count : 0;
+
+            _artifactSummaryBadge.Text = string.Format(
+                "{0} (PID {1}) · {2} Flow Nodes · {3} Runs · {4} Net Flows",
+                rep.ProcessName ?? "Process",
+                rep.ProcessId,
+                nodes,
+                runs,
+                flows);
+
+            int maxVal = Math.Max(1, Math.Max(runs, Math.Max(flows, Math.Max(urls, Math.Max(regs, hist)))));
+
+            AddCompactHorizontalBar(_artifactBarsHost, "OS Executions", runs, maxVal, FrozenBrush(56, 189, 248));
+            AddCompactHorizontalBar(_artifactBarsHost, "Logged Net Flows", flows, maxVal, FrozenBrush(245, 158, 11));
+            AddCompactHorizontalBar(_artifactBarsHost, "Web / Ad Frames", urls, maxVal, FrozenBrush(16, 185, 129));
+            AddCompactHorizontalBar(_artifactBarsHost, "Registry Artifacts", regs, maxVal, FrozenBrush(167, 139, 250));
+            AddCompactHorizontalBar(_artifactBarsHost, "Timeline Records", hist, maxVal, FrozenBrush(244, 63, 94));
+        }
+
+        private static void AddCompactHorizontalBar(StackPanel host, string label, int count, int maxVal, Brush barBrush)
+        {
+            Grid row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(114) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+
+            TextBlock lbl = WidgetTheme.MakeSingleLineText(label, 10.2, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi);
+            SetColumn(lbl, 0);
+            row.Children.Add(lbl);
+
+            Border track = new Border
+            {
+                Height = 9,
+                CornerRadius = new CornerRadius(4),
+                Background = WidgetTheme.BrushInputBg,
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center,
+                ClipToBounds = true
+            };
+            double ratio = maxVal > 0 ? WidgetTheme.ClampSafe((double)count / maxVal, 0.0, 1.0) : 0.0;
+            Grid barGrid = new Grid();
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.02, ratio), GridUnitType.Star) });
+            barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, 1.0 - ratio), GridUnitType.Star) });
+            Border fill = new Border
+            {
+                Background = barBrush,
+                CornerRadius = new CornerRadius(3),
+                Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed
+            };
+            SetColumn(fill, 0);
+            barGrid.Children.Add(fill);
+            track.Child = barGrid;
+            SetColumn(track, 1);
+            row.Children.Add(track);
+
+            TextBlock valTxt = WidgetTheme.MakeSingleLineText(count.ToString(), 10.4, FontWeights.Bold, barBrush, WidgetTheme.FontMono);
+            valTxt.HorizontalAlignment = HorizontalAlignment.Right;
+            SetColumn(valTxt, 2);
+            row.Children.Add(valTxt);
+
+            host.Children.Add(row);
         }
 
         private UIElement BuildLineageCardBody()
         {
-            ScrollViewer sv = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(10, 6, 10, 6)
-            };
-            StackPanel sp = new StackPanel();
+            StackPanel sp = new StackPanel { Margin = new Thickness(10, 6, 10, 8) };
 
             Grid topIds = new Grid { Margin = new Thickness(0, 0, 0, 4) };
-            topIds.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
-            topIds.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.8, GridUnitType.Star) });
+            topIds.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+            topIds.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.75, GridUnitType.Star) });
             topIds.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.1, GridUnitType.Star) });
 
             _fValProcessName = AddMetricCell(topIds, 0, "Process Name:", "—", WidgetTheme.BrushTextPrimary);
-            _fValPid = AddMetricCell(topIds, 1, "Process ID (PID):", "—", WidgetTheme.BrushCyan);
-            _fValPpid = AddMetricCell(topIds, 2, "Parent PID (PPID):", "—", WidgetTheme.BrushEmerald);
+            _fValPid = AddMetricCell(topIds, 1, "PID:", "—", WidgetTheme.BrushCyan);
+            _fValPpid = AddMetricCell(topIds, 2, "Parent (PPID):", "—", WidgetTheme.BrushEmerald);
             sp.Children.Add(topIds);
 
             _fValExePath = AddKeyValRow(sp, "Executable Path:", "—", WidgetTheme.BrushTextPrimary, false);
-            _fValCmdLine = AddKeyValRow(sp, "Command Executed:", "—", WidgetTheme.BrushTextSecondary, false);
-            _fValSigHash = AddKeyValRow(sp, "Signature & SHA-256:", "—", WidgetTheme.BrushCyan, false);
-
-            sv.Content = sp;
-            return sv;
+            _fValCmdLine = AddKeyValRow(sp, "Command Line:", "—", WidgetTheme.BrushTextSecondary, false);
+            _fValSigHash = AddKeyValRow(sp, "Sign & SHA-256:", "—", WidgetTheme.BrushCyan, false);
+            return sp;
         }
 
         private UIElement BuildProvenanceCardBody()
         {
-            ScrollViewer sv = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(10, 6, 10, 6)
-            };
-            StackPanel sp = new StackPanel();
+            StackPanel sp = new StackPanel { Margin = new Thickness(10, 6, 10, 8) };
 
             Grid topInst = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             topInst.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -767,51 +1385,155 @@ namespace WinSecurePC.Widget
             _fValLastRun = AddMetricCell(topInst, 2, "Last Executed:", "—", WidgetTheme.BrushCyan);
             sp.Children.Add(topInst);
 
-            _fValInstallAccount = AddKeyValRow(sp, "Installed By Account:", "—", WidgetTheme.BrushTextPrimary, false);
+            _fValInstallAccount = AddKeyValRow(sp, "Installed By:", "—", WidgetTheme.BrushTextPrimary, false);
             _fValRunCount = AddKeyValRow(sp, "Execution Count:", "—", WidgetTheme.BrushAmber, false);
-            _fValService = AddKeyValRow(sp, "Service / App Role:", "—", WidgetTheme.BrushCyan, false);
+            _fValService = AddKeyValRow(sp, "Service / Role:", "—", WidgetTheme.BrushCyan, false);
             _fValWebSummary = AddKeyValRow(sp, "Website & Trigger:", "—", WidgetTheme.BrushEmerald, false);
             _fValAdId = AddKeyValRow(sp, "Ad & Creative ID:", "—", WidgetTheme.BrushAmber, false);
-            _fValPageFrame = AddKeyValRow(sp, "Page Frame / Iframe:", "—", WidgetTheme.BrushCyan, false);
+            _fValPageFrame = AddKeyValRow(sp, "Page / Ad Frame:", "—", WidgetTheme.BrushCyan, false);
             _fValServiceDesc = AddKeyValRow(sp, "Details:", "—", WidgetTheme.BrushTextSecondary, true);
-
-            sv.Content = sp;
-            return sv;
+            return sp;
         }
 
         private UIElement BuildBrowserUrlHistoryCardBody()
         {
-            _browserUrlGrid = new DataGrid { BorderThickness = new Thickness(0) };
+            _browserUrlGrid = new DataGrid
+            {
+                BorderThickness = new Thickness(0),
+                MaxHeight = 235
+            };
             StyleSortableGrid(_browserUrlGrid);
-            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Visit Time", "VisitTimeLocal", true, 126, 160));
-            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Status", "StatusBadge", true, 96, 138));
-            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Website / URL Accessed", "Url", true, 175, 340));
-            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Ad & Ad ID", "AdAndIdSummary", true, 150, 320));
-            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Page Frame / Iframe", "PageFrameSummary", true, 155, 340));
-            _browserUrlGrid.Columns.Add(WidgetTheme.MakeStarCol("Triggered Endpoint", "CorrelatedEndpoint", true, 145));
+            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Visit Time", "VisitTimeLocal", true, 120, 155));
+            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Status", "StatusBadge", true, 92, 134));
+            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Website / URL Accessed", "Url", true, 165, 320));
+            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Ad & Ad ID", "AdAndIdSummary", true, 140, 300));
+            _browserUrlGrid.Columns.Add(WidgetTheme.MakeAutoCol("Page Frame / Iframe", "PageFrameSummary", true, 145, 320));
+            _browserUrlGrid.Columns.Add(WidgetTheme.MakeStarCol("Triggered Endpoint", "CorrelatedEndpoint", true, 140));
+            AttachDossierGridContextMenu(_browserUrlGrid, "Browser");
             return _browserUrlGrid;
         }
 
         private UIElement BuildRegistryCardBody()
         {
-            _registryGrid = new DataGrid { BorderThickness = new Thickness(0) };
+            _registryGrid = new DataGrid
+            {
+                BorderThickness = new Thickness(0),
+                MaxHeight = 220
+            };
             StyleSortableGrid(_registryGrid);
-            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Category", "Category", false, 88, 145));
-            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Registry Key Path", "RegistryPath", true, 175, 360));
-            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Value", "ValueName", true, 75, 145));
-            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Modified", "LastModifiedLocal", true, 122, 155));
-            _registryGrid.Columns.Add(WidgetTheme.MakeStarCol("Data / Target", "ValueData", true, 150));
+            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Category", "Category", false, 84, 140));
+            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Registry Key Path", "RegistryPath", true, 165, 340));
+            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Value", "ValueName", true, 72, 140));
+            _registryGrid.Columns.Add(WidgetTheme.MakeAutoCol("Modified", "LastModifiedLocal", true, 118, 152));
+            _registryGrid.Columns.Add(WidgetTheme.MakeStarCol("Data / Target", "ValueData", true, 140));
+            AttachDossierGridContextMenu(_registryGrid, "Registry");
             return _registryGrid;
         }
 
         private UIElement BuildHistoryCardBody()
         {
-            _historyGrid = new DataGrid { BorderThickness = new Thickness(0) };
+            _historyGrid = new DataGrid
+            {
+                BorderThickness = new Thickness(0),
+                MaxHeight = 220
+            };
             StyleSortableGrid(_historyGrid);
-            _historyGrid.Columns.Add(WidgetTheme.MakeAutoCol("Execution / Event Time", "TimestampLocal", true, 138, 175));
-            _historyGrid.Columns.Add(WidgetTheme.MakeAutoCol("Artifact Source", "Source", false, 120, 175));
-            _historyGrid.Columns.Add(WidgetTheme.MakeStarCol("Execution / Session Detail", "Detail", true, 200));
+            _historyGrid.Columns.Add(WidgetTheme.MakeAutoCol("Execution / Event Time", "TimestampLocal", true, 130, 170));
+            _historyGrid.Columns.Add(WidgetTheme.MakeAutoCol("Artifact Source", "Source", false, 112, 165));
+            _historyGrid.Columns.Add(WidgetTheme.MakeStarCol("Execution / Session Detail", "Detail", true, 180));
+            AttachDossierGridContextMenu(_historyGrid, "History");
             return _historyGrid;
+        }
+
+        private void AttachDossierGridContextMenu(DataGrid grid, string kind)
+        {
+            if (grid == null) return;
+            grid.MouseRightButtonUp += delegate(object sender, MouseButtonEventArgs e)
+            {
+                DependencyObject dep = e.OriginalSource as DependencyObject;
+                while (dep != null && !(dep is DataGridRow))
+                {
+                    dep = VisualTreeHelper.GetParent(dep);
+                }
+                DataGridRow row = dep as DataGridRow;
+                if (row != null && row.Item != null)
+                {
+                    grid.SelectedItem = row.Item;
+                }
+
+                object item = grid.SelectedItem;
+                if (item == null) return;
+
+                ContextMenu cm = WidgetTheme.MakeBlueTeamContextMenu();
+                if (kind == "Registry")
+                {
+                    ForensicRegistryEntry reg = item as ForensicRegistryEntry;
+                    if (reg != null)
+                    {
+                        cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Registry Key Path", WidgetTheme.BrushCyan, true, delegate
+                        {
+                            Clipboard.SetText(reg.RegistryPath ?? "");
+                            if (_setFooterNotice != null) _setFooterNotice("Copied registry path -> " + (reg.RegistryPath ?? ""));
+                        }));
+                        cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Full Registry Entry (Key + Value + Data)", WidgetTheme.BrushTextPrimary, true, delegate
+                        {
+                            string line = string.Format("[{0}] {1} | {2} = {3} ({4})", reg.Category, reg.RegistryPath, reg.ValueName, reg.ValueData, reg.LastModifiedLocal);
+                            Clipboard.SetText(line);
+                            if (_setFooterNotice != null) _setFooterNotice("Copied full registry forensic record to clipboard.");
+                        }));
+                    }
+                }
+                else if (kind == "Browser")
+                {
+                    ForensicBrowserUrlEntry urlRow = item as ForensicBrowserUrlEntry;
+                    if (urlRow != null)
+                    {
+                        cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Website / URL", WidgetTheme.BrushEmerald, true, delegate
+                        {
+                            Clipboard.SetText(urlRow.Url ?? "");
+                            if (_setFooterNotice != null) _setFooterNotice("Copied URL to clipboard.");
+                        }));
+                        cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Full Web & Ad-Frame Forensic Row", WidgetTheme.BrushTextPrimary, true, delegate
+                        {
+                            string line = string.Format("{0} | {1} | {2} | Ad: {3} | Frame: {4} | Endpoint: {5}",
+                                urlRow.VisitTimeLocal, urlRow.StatusBadge, urlRow.Url, urlRow.AdAndIdSummary, urlRow.PageFrameSummary, urlRow.CorrelatedEndpoint);
+                            Clipboard.SetText(line);
+                            if (_setFooterNotice != null) _setFooterNotice("Copied full web & frame forensic row to clipboard.");
+                        }));
+                    }
+                }
+                else
+                {
+                    ForensicHistoryEntry hist = item as ForensicHistoryEntry;
+                    if (hist != null)
+                    {
+                        cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Execution Timeline Record", WidgetTheme.BrushCyan, true, delegate
+                        {
+                            string line = string.Format("{0} | [{1}] {2}", hist.TimestampLocal, hist.Source, hist.Detail);
+                            Clipboard.SetText(line);
+                            if (_setFooterNotice != null) _setFooterNotice("Copied execution timeline record to clipboard.");
+                        }));
+                    }
+                }
+
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuSeparator());
+                cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Copy Complete Process Forensic Dossier", WidgetTheme.BrushTextSecondary, _currentReport != null, delegate
+                {
+                    CopyCurrentDossier();
+                }));
+                if (_currentReport != null && _currentReport.ExecutableExists)
+                {
+                    cm.Items.Add(WidgetTheme.MakeBlueTeamMenuItem("Analyze Current Binary on VirusTotal", WidgetTheme.BrushCrimsonBright, true, delegate
+                    {
+                        OpenVirusTotalForCurrentBinary(null);
+                    }));
+                }
+
+                cm.PlacementTarget = grid;
+                cm.Placement = PlacementMode.MousePoint;
+                cm.IsOpen = true;
+                e.Handled = true;
+            };
         }
 
         private void StyleSortableGrid(DataGrid grid)
@@ -850,448 +1572,146 @@ namespace WinSecurePC.Widget
             }
         }
 
+        private static StackPanel MakeLegendSwatch(Color c, string label)
+        {
+            StackPanel sp = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 1, 10, 1),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            SolidColorBrush br = new SolidColorBrush(c);
+            br.Freeze();
+            sp.Children.Add(new Border
+            {
+                Width = 10,
+                Height = 10,
+                CornerRadius = new CornerRadius(3),
+                Background = br,
+                Margin = new Thickness(0, 0, 4, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            sp.Children.Add(WidgetTheme.MakeSingleLineText(label, 9.8, FontWeights.SemiBold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontUi));
+            return sp;
+        }
+
         // =========================================================================
-        // MOVABLE, EXPANDABLE, MAGNETIC SNAP-IN-PLACE CARDS
+        // PUBLIC WORKSPACE ACTIONS & TARGET QUERYING
         // =========================================================================
-        private void CreateMovableCard(
-            string cardId,
-            string title,
-            Brush accent,
-            UIElement bodyContent,
-            UIElement extraHeaderControls,
-            double defaultX,
-            double defaultY,
-            double defaultW,
-            double defaultH,
-            double minW,
-            double minH,
-            int defaultZ)
+        private void AddViewpointButton(StackPanel host, string key, string label, string tooltip)
         {
-            CardInstance inst = new CardInstance
-            {
-                Id = cardId,
-                X = defaultX,
-                Y = defaultY,
-                Width = defaultW,
-                Height = defaultH,
-                MinW = minW,
-                MinH = minH,
-                ZIndex = defaultZ
-            };
-
-            Border outer = new Border
-            {
-                Background = WidgetTheme.BrushCardBg,
-                BorderBrush = WidgetTheme.BrushBorderBright,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(7),
-                Width = defaultW,
-                Height = defaultH,
-                ClipToBounds = true
-            };
-            outer.PreviewMouseDown += delegate { BringCardToFront(inst, false); };
-
-            Grid cardGrid = new Grid();
-            cardGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-            Border hdrBorder = new Border
-            {
-                Background = WidgetTheme.BrushHeaderBg,
-                BorderBrush = accent,
-                BorderThickness = new Thickness(3, 0, 0, 1),
-                Padding = new Thickness(8, 4, 6, 4),
-                MinHeight = 28
-            };
-
-            Grid hdrGrid = new Grid();
-            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            hdrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            Grid dragTitleHost = new Grid();
-            StackPanel titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            titleStack.Children.Add(WidgetTheme.MakeSingleLineText("⠿  ", 11.5, FontWeights.Bold, accent, WidgetTheme.FontMono));
-            titleStack.Children.Add(WidgetTheme.MakeSingleLineText(title, 10.5, FontWeights.Bold, accent, WidgetTheme.FontMono));
-            dragTitleHost.Children.Add(titleStack);
-
-            double rawDragX = 0;
-            double rawDragY = 0;
-
-            Thumb moveThumb = new Thumb
-            {
-                Opacity = 0.01,
-                Background = Brushes.Transparent,
-                Cursor = Cursors.SizeAll,
-                ToolTip = "Drag to move — edges snap magnetically to neighboring cards & workspace borders"
-            };
-            moveThumb.DragStarted += delegate
-            {
-                if (_maximizedCardId == inst.Id) return;
-                BringCardToFront(inst, false);
-                rawDragX = inst.X;
-                rawDragY = inst.Y;
-                inst.LockBadge.Text = "🧲 Snapping";
-                inst.LockBadge.Foreground = WidgetTheme.BrushCyan;
-                outer.BorderBrush = accent;
-            };
-            moveThumb.DragDelta += delegate(object s, DragDeltaEventArgs e)
-            {
-                if (_maximizedCardId == inst.Id) return;
-                rawDragX = Math.Max(0, rawDragX + e.HorizontalChange);
-                rawDragY = Math.Max(0, rawDragY + e.VerticalChange);
-
-                double snappedX, snappedY;
-                double? guideX, guideY;
-                ComputeMagneticMoveSnap(inst, rawDragX, rawDragY, out snappedX, out snappedY, out guideX, out guideY);
-
-                inst.X = snappedX;
-                inst.Y = snappedY;
-                Canvas.SetLeft(outer, inst.X);
-                Canvas.SetTop(outer, inst.Y);
-                ShowSnapGuides(guideX, guideY);
-                UpdateWorkspaceBounds();
-            };
-            moveThumb.DragCompleted += delegate
-            {
-                if (_maximizedCardId == inst.Id) return;
-                HideSnapGuides();
-                inst.LockBadge.Text = "🔒 Locked";
-                inst.LockBadge.Foreground = WidgetTheme.BrushTextMuted;
-                outer.BorderBrush = WidgetTheme.BrushBorderBright;
-                UpdateWorkspaceBounds();
-                PersistCardLayout();
-            };
-            dragTitleHost.Children.Add(moveThumb);
-            SetColumn(dragTitleHost, 0);
-            hdrGrid.Children.Add(dragTitleHost);
-
-            if (extraHeaderControls != null)
-            {
-                SetColumn(extraHeaderControls, 1);
-                hdrGrid.Children.Add(extraHeaderControls);
-            }
-
-            TextBlock lockBadge = WidgetTheme.MakeSingleLineText("🔒 Locked", 9.6, FontWeights.SemiBold, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
-            lockBadge.Margin = new Thickness(4, 0, 6, 0);
-            SetColumn(lockBadge, 2);
-            hdrGrid.Children.Add(lockBadge);
-            inst.LockBadge = lockBadge;
-
-            Button expandBtn = WidgetTheme.MakeTacticalButton("⤢", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(6, 1, 6, 1));
-            expandBtn.MinHeight = 20;
-            expandBtn.ToolTip = "Expand card full-workspace / Restore locked position";
-            expandBtn.Click += delegate { ToggleMaximizeCard(inst); };
-            SetColumn(expandBtn, 3);
-            hdrGrid.Children.Add(expandBtn);
-            inst.ExpandToggleBtn = expandBtn;
-
-            hdrBorder.Child = hdrGrid;
-            SetRow(hdrBorder, 0);
-            cardGrid.Children.Add(hdrBorder);
-
-            Grid bodyHost = new Grid();
-            bodyHost.Children.Add(bodyContent);
-
-            Thumb rightResize = new Thumb
-            {
-                Width = 6,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Stretch,
-                Opacity = 0.01,
-                Background = Brushes.Transparent,
-                Cursor = Cursors.SizeWE
-            };
-            WireResizeThumb(inst, accent, rightResize, true, false);
-            bodyHost.Children.Add(rightResize);
-
-            Thumb bottomResize = new Thumb
-            {
-                Height = 6,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Opacity = 0.01,
-                Background = Brushes.Transparent,
-                Cursor = Cursors.SizeNS
-            };
-            WireResizeThumb(inst, accent, bottomResize, false, true);
-            bodyHost.Children.Add(bottomResize);
-
-            Grid cornerVisual = new Grid
-            {
-                Width = 16,
-                Height = 16,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom
-            };
-            TextBlock cornerGlyph = WidgetTheme.MakeSingleLineText("◢", 10.5, FontWeights.Bold, WidgetTheme.BrushTextMuted, WidgetTheme.FontMono);
-            cornerGlyph.HorizontalAlignment = HorizontalAlignment.Right;
-            cornerGlyph.VerticalAlignment = VerticalAlignment.Bottom;
-            cornerGlyph.Margin = new Thickness(0, 0, 2, 1);
-            cornerVisual.Children.Add(cornerGlyph);
-
-            Thumb cornerResize = new Thumb
-            {
-                Opacity = 0.01,
-                Background = Brushes.Transparent,
-                Cursor = Cursors.SizeNWSE,
-                ToolTip = "Drag corner to expand or resize — snaps magnetically to neighboring card edges"
-            };
-            WireResizeThumb(inst, accent, cornerResize, true, true);
-            cornerVisual.Children.Add(cornerResize);
-            bodyHost.Children.Add(cornerVisual);
-
-            SetRow(bodyHost, 1);
-            cardGrid.Children.Add(bodyHost);
-
-            outer.Child = cardGrid;
-            inst.Outer = outer;
-
-            Canvas.SetLeft(outer, inst.X);
-            Canvas.SetTop(outer, inst.Y);
-            Panel.SetZIndex(outer, inst.ZIndex);
-
-            _cards.Add(inst);
-            _cardMap[cardId] = inst;
-            _workspaceCanvas.Children.Add(outer);
+            Button btn = WidgetTheme.MakeTacticalButton(label, WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            btn.MinHeight = 22;
+            btn.Margin = new Thickness(0, 0, 3, 0);
+            btn.ToolTip = tooltip;
+            btn.Click += delegate { SwitchViewpoint(key); };
+            _viewpointBtns[key] = btn;
+            host.Children.Add(btn);
         }
 
-        private void WireResizeThumb(CardInstance inst, Brush accent, Thumb thumb, bool resizeW, bool resizeH)
+        private static string NormalizeViewpointName(string raw)
         {
-            double rawW = 0;
-            double rawH = 0;
+            if (string.Equals(raw, ViewWaterfall, StringComparison.OrdinalIgnoreCase)) return ViewWaterfall;
+            if (string.Equals(raw, ViewHostCoreOrbit, StringComparison.OrdinalIgnoreCase)) return ViewHostCoreOrbit;
+            return ViewTieredFlow;
+        }
 
-            thumb.DragStarted += delegate
+        private void SyncViewpointButtonsVisual()
+        {
+            foreach (KeyValuePair<string, Button> kv in _viewpointBtns)
             {
-                if (_maximizedCardId == inst.Id) return;
-                BringCardToFront(inst, false);
-                rawW = inst.Width;
-                rawH = inst.Height;
-                inst.LockBadge.Text = "🧲 Sizing";
-                inst.LockBadge.Foreground = WidgetTheme.BrushCyan;
-                inst.Outer.BorderBrush = accent;
-            };
-            thumb.DragDelta += delegate(object s, DragDeltaEventArgs e)
-            {
-                if (_maximizedCardId == inst.Id) return;
-                double? guideX = null;
-                double? guideY = null;
+                bool active = string.Equals(kv.Key, _activeViewpoint, StringComparison.OrdinalIgnoreCase);
+                string label = kv.Key == ViewWaterfall ? "⇣ Waterfall"
+                    : (kv.Key == ViewHostCoreOrbit ? "◎ Host Core Orbit" : "⇄ Tiered Flow");
+                Button styled = active
+                    ? WidgetTheme.MakeTacticalButton(label, BrushGoldSelect, FrozenAlphaBrush(42, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2))
+                    : WidgetTheme.MakeTacticalButton(label, WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+                kv.Value.Template = styled.Template;
+                kv.Value.Foreground = active ? BrushGoldSelect : WidgetTheme.BrushTextSecondary;
+            }
+        }
 
-                if (resizeW)
+        private void SaveCustomPositionForActiveViewpoint(string nodeId, Point pt)
+        {
+            if (string.IsNullOrEmpty(nodeId)) return;
+            _customGraphNodePositions[_activeViewpoint + "|" + nodeId] = pt;
+        }
+
+        public void SwitchViewpoint(string viewpointKey)
+        {
+            string norm = NormalizeViewpointName(viewpointKey);
+            _activeViewpoint = norm;
+            ClearNodeSelection();
+            SyncViewpointButtonsVisual();
+
+            if (_camera != null) _camera.AutoFit = true;
+            if (_currentReport != null)
+            {
+                RenderTopDownFlowGraph(_currentReport);
+                if (_camera != null) _camera.FitToBounds(true);
+            }
+            if (_refreshPopoutGraphCallback != null)
+            {
+                _refreshPopoutGraphCallback();
+            }
+        }
+
+        public void ResetMapToDefault()
+        {
+            _activeViewpoint = ViewTieredFlow;
+            _customGraphNodePositions.Clear();
+            _customGraphNodeSizes.Clear();
+            _collapsedNodeIds.Clear();
+            _collapsedIsolatedIds.Clear();
+            ClearNodeSelection();
+            SyncViewpointButtonsVisual();
+
+            if (_camera != null)
+            {
+                if (_camera.MarqueeModeEnabled)
                 {
-                    rawW = WidgetTheme.ClampSafe(rawW + e.HorizontalChange, inst.MinW, 3400);
-                    double snappedRight = SnapEdgeCoordinateX(inst, inst.X + rawW, out guideX);
-                    inst.Width = WidgetTheme.ClampSafe(snappedRight - inst.X, inst.MinW, 3400);
-                    inst.Outer.Width = inst.Width;
+                    _camera.MarqueeModeEnabled = false;
+                    if (_marqueeToggleBtn != null)
+                    {
+                        Button normalStyle = WidgetTheme.MakeTacticalButton("⬚ Select", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+                        _marqueeToggleBtn.Template = normalStyle.Template;
+                        _marqueeToggleBtn.Foreground = WidgetTheme.BrushTextSecondary;
+                    }
                 }
-                if (resizeH)
-                {
-                    rawH = WidgetTheme.ClampSafe(rawH + e.VerticalChange, inst.MinH, 2400);
-                    double snappedBottom = SnapEdgeCoordinateY(inst, inst.Y + rawH, out guideY);
-                    inst.Height = WidgetTheme.ClampSafe(snappedBottom - inst.Y, inst.MinH, 2400);
-                    inst.Outer.Height = inst.Height;
-                }
-
-                ShowSnapGuides(guideX, guideY);
-                UpdateWorkspaceBounds();
-            };
-            thumb.DragCompleted += delegate
-            {
-                if (_maximizedCardId == inst.Id) return;
-                HideSnapGuides();
-                inst.LockBadge.Text = "🔒 Locked";
-                inst.LockBadge.Foreground = WidgetTheme.BrushTextMuted;
-                inst.Outer.BorderBrush = WidgetTheme.BrushBorderBright;
-                UpdateWorkspaceBounds();
-                PersistCardLayout();
-                if (inst.Id == "card_graph") FitGraphToCardViewport();
-            };
-        }
-
-        private void ComputeMagneticMoveSnap(
-            CardInstance moving,
-            double rawX,
-            double rawY,
-            out double snappedX,
-            out double snappedY,
-            out double? guideX,
-            out double? guideY)
-        {
-            snappedX = rawX;
-            snappedY = rawY;
-            guideX = null;
-            guideY = null;
-
-            double bestDx = SnapThresholdPx + 1.0;
-            double bestDy = SnapThresholdPx + 1.0;
-
-            double vw = Math.Max(400, _workspaceScroll.ActualWidth - 2);
-            double vh = Math.Max(300, _workspaceScroll.ActualHeight - 2);
-
-            // Snap to outer workspace borders (0 and right/bottom edge)
-            TrySnapDelta(rawX, 0, ref bestDx, ref snappedX, ref guideX, 0);
-            if (vw > moving.Width)
-            {
-                TrySnapDelta(rawX, vw - moving.Width, ref bestDx, ref snappedX, ref guideX, vw);
-            }
-            TrySnapDelta(rawY, 0, ref bestDy, ref snappedY, ref guideY, 0);
-            if (vh > moving.Height)
-            {
-                TrySnapDelta(rawY, vh - moving.Height, ref bestDy, ref snappedY, ref guideY, vh);
+                _camera.AutoFit = true;
             }
 
-            // Snap magnetically to every other card's edges & standard 8px gap
-            for (int i = 0; i < _cards.Count; i++)
+            if (_currentReport != null)
             {
-                CardInstance other = _cards[i];
-                if (other == moving || other.Outer.Visibility != Visibility.Visible) continue;
-
-                // X alignments: Left-to-Left, Right-to-Right, Left-to-Right+Gap, Right-to-Left-Gap, Flush
-                TrySnapDelta(rawX, other.X, ref bestDx, ref snappedX, ref guideX, other.X);
-                TrySnapDelta(rawX, (other.X + other.Width) - moving.Width, ref bestDx, ref snappedX, ref guideX, other.X + other.Width);
-                TrySnapDelta(rawX, other.X + other.Width + CardGapPx, ref bestDx, ref snappedX, ref guideX, other.X + other.Width + (CardGapPx * 0.5));
-                TrySnapDelta(rawX, other.X - moving.Width - CardGapPx, ref bestDx, ref snappedX, ref guideX, other.X - (CardGapPx * 0.5));
-                TrySnapDelta(rawX, other.X + other.Width, ref bestDx, ref snappedX, ref guideX, other.X + other.Width);
-                TrySnapDelta(rawX, other.X - moving.Width, ref bestDx, ref snappedX, ref guideX, other.X);
-
-                // Y alignments: Top-to-Top, Bottom-to-Bottom, Top-to-Bottom+Gap, Bottom-to-Top-Gap, Flush
-                TrySnapDelta(rawY, other.Y, ref bestDy, ref snappedY, ref guideY, other.Y);
-                TrySnapDelta(rawY, (other.Y + other.Height) - moving.Height, ref bestDy, ref snappedY, ref guideY, other.Y + other.Height);
-                TrySnapDelta(rawY, other.Y + other.Height + CardGapPx, ref bestDy, ref snappedY, ref guideY, other.Y + other.Height + (CardGapPx * 0.5));
-                TrySnapDelta(rawY, other.Y - moving.Height - CardGapPx, ref bestDy, ref snappedY, ref guideY, other.Y - (CardGapPx * 0.5));
-                TrySnapDelta(rawY, other.Y + other.Height, ref bestDy, ref snappedY, ref guideY, other.Y + other.Height);
-                TrySnapDelta(rawY, other.Y - moving.Height, ref bestDy, ref snappedY, ref guideY, other.Y);
+                RenderTopDownFlowGraph(_currentReport);
             }
-
-            snappedX = Math.Max(0, Math.Round(snappedX));
-            snappedY = Math.Max(0, Math.Round(snappedY));
-        }
-
-        private double SnapEdgeCoordinateX(CardInstance resizing, double rawRight, out double? guideX)
-        {
-            double snapped = rawRight;
-            guideX = null;
-            double best = SnapThresholdPx + 1.0;
-            double vw = Math.Max(400, _workspaceScroll.ActualWidth - 2);
-
-            TrySnapDelta(rawRight, vw, ref best, ref snapped, ref guideX, vw);
-            for (int i = 0; i < _cards.Count; i++)
+            if (_camera != null)
             {
-                CardInstance other = _cards[i];
-                if (other == resizing || other.Outer.Visibility != Visibility.Visible) continue;
-                TrySnapDelta(rawRight, other.X + other.Width, ref best, ref snapped, ref guideX, other.X + other.Width);
-                TrySnapDelta(rawRight, other.X - CardGapPx, ref best, ref snapped, ref guideX, other.X - (CardGapPx * 0.5));
-                TrySnapDelta(rawRight, other.X, ref best, ref snapped, ref guideX, other.X);
+                _camera.FitToBounds(true);
             }
-            return Math.Round(snapped);
-        }
-
-        private double SnapEdgeCoordinateY(CardInstance resizing, double rawBottom, out double? guideY)
-        {
-            double snapped = rawBottom;
-            guideY = null;
-            double best = SnapThresholdPx + 1.0;
-            double vh = Math.Max(300, _workspaceScroll.ActualHeight - 2);
-
-            TrySnapDelta(rawBottom, vh, ref best, ref snapped, ref guideY, vh);
-            for (int i = 0; i < _cards.Count; i++)
+            if (_refreshPopoutGraphCallback != null)
             {
-                CardInstance other = _cards[i];
-                if (other == resizing || other.Outer.Visibility != Visibility.Visible) continue;
-                TrySnapDelta(rawBottom, other.Y + other.Height, ref best, ref snapped, ref guideY, other.Y + other.Height);
-                TrySnapDelta(rawBottom, other.Y - CardGapPx, ref best, ref snapped, ref guideY, other.Y - (CardGapPx * 0.5));
-                TrySnapDelta(rawBottom, other.Y, ref best, ref snapped, ref guideY, other.Y);
+                _refreshPopoutGraphCallback();
             }
-            return Math.Round(snapped);
-        }
-
-        private static void TrySnapDelta(double rawVal, double targetVal, ref double bestDelta, ref double outSnapped, ref double? outGuide, double guideCoord)
-        {
-            if (targetVal < 0) return;
-            double d = Math.Abs(rawVal - targetVal);
-            if (d <= SnapThresholdPx && d < bestDelta)
+            if (_setFooterNotice != null)
             {
-                bestDelta = d;
-                outSnapped = targetVal;
-                outGuide = guideCoord;
+                _setFooterNotice("Reset Traffic Analysis map to default view (Tiered Flow, all cards expanded & auto-fitted).");
             }
-        }
-
-        private void ShowSnapGuides(double? gx, double? gy)
-        {
-            double w = Math.Max(_workspaceCanvas.Width, _workspaceScroll.ActualWidth);
-            double h = Math.Max(_workspaceCanvas.Height, _workspaceScroll.ActualHeight);
-
-            if (gx.HasValue)
-            {
-                _snapGuideV.X1 = gx.Value;
-                _snapGuideV.X2 = gx.Value;
-                _snapGuideV.Y1 = 0;
-                _snapGuideV.Y2 = h;
-                _snapGuideV.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                _snapGuideV.Visibility = Visibility.Collapsed;
-            }
-
-            if (gy.HasValue)
-            {
-                _snapGuideH.X1 = 0;
-                _snapGuideH.X2 = w;
-                _snapGuideH.Y1 = gy.Value;
-                _snapGuideH.Y2 = gy.Value;
-                _snapGuideH.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                _snapGuideH.Visibility = Visibility.Collapsed;
-            }
-        }
-
-        private void HideSnapGuides()
-        {
-            _snapGuideV.Visibility = Visibility.Collapsed;
-            _snapGuideH.Visibility = Visibility.Collapsed;
-        }
-
-        private Size GetCleanWorkspaceViewportSize()
-        {
-            UpdateLayout();
-            double topBarTotal = (_topBarBorder != null && _topBarBorder.ActualHeight > 0)
-                ? (_topBarBorder.ActualHeight + 8.0)
-                : 46.0;
-            double cleanW = ActualWidth > 100 ? (ActualWidth - 4.0) : (_workspaceScroll.ActualWidth - 4.0);
-            double cleanH = ActualHeight > 120 ? (ActualHeight - topBarTotal - 4.0) : (_workspaceScroll.ActualHeight - 4.0);
-            return new Size(
-                Math.Floor(Math.Max(780.0, cleanW)),
-                Math.Floor(Math.Max(390.0, cleanH)));
         }
 
         public void AutoSizeAllCardsNow()
         {
-            if (_maximizedCardId != null)
+            _savedDockWidth = DefaultDockWidth;
+            if (!_isDockVisible)
             {
-                CardInstance prevMax;
-                if (_cardMap.TryGetValue(_maximizedCardId, out prevMax))
-                {
-                    ToggleMaximizeCard(prevMax);
-                }
+                SetRightDockVisible(true);
             }
-            _workspaceCanvas.Width = 10;
-            _workspaceCanvas.Height = 10;
-            _workspaceScroll.UpdateLayout();
-
-            Size clean = GetCleanWorkspaceViewportSize();
-            ApplyInitialProportionalLayout(clean.Width, clean.Height);
-            PersistCardLayout();
-            _workspaceScroll.UpdateLayout();
-            CompactAndFitGraphToViewport();
-            if (_setFooterNotice != null)
+            else
             {
-                _setFooterNotice("Auto-sized & magnetically locked all 6 Forensics cards to fit the window.");
+                _dockColDef.Width = new GridLength(DefaultDockWidth);
             }
+            SavePersistedDockPreferences();
+            ResetMapToDefault();
         }
 
         public VirusTotalWindow OpenVirusTotalForCurrentBinary(VirusTotalReport preloadedShowcase)
@@ -1318,220 +1738,958 @@ namespace WinSecurePC.Widget
             return vtWin;
         }
 
-        private void ToggleMaximizeCard(CardInstance inst)
+        public bool SimulatePopoutDragFirstNodeForVerification(double dx, double dy)
         {
-            if (_maximizedCardId == inst.Id)
+            if (_activePopoutWin == null || !_activePopoutWin.IsLoaded || _lastPopoutInteractiveNodeCount <= 0)
+                return false;
+            foreach (KeyValuePair<string, Rect> kv in new List<KeyValuePair<string, Rect>>(_liveNodeRects))
             {
-                _maximizedCardId = null;
-                Button restoredBtn = WidgetTheme.MakeTacticalButton("⤢", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(6, 1, 6, 1));
-                inst.ExpandToggleBtn.Template = restoredBtn.Template;
-                for (int i = 0; i < _cards.Count; i++)
-                {
-                    CardInstance c = _cards[i];
-                    c.Outer.Visibility = Visibility.Visible;
-                    Canvas.SetLeft(c.Outer, c.X);
-                    Canvas.SetTop(c.Outer, c.Y);
-                    c.Outer.Width = c.Width;
-                    c.Outer.Height = c.Height;
-                    Panel.SetZIndex(c.Outer, c.ZIndex);
-                }
-                UpdateWorkspaceBounds();
+                if (string.Equals(kv.Key, "__placeholder__", StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsNodeHiddenByCollapse(kv.Key)) continue;
+                Rect r = kv.Value;
+                Rect moved = new Rect(Math.Round(r.Left + dx), Math.Round(r.Top + dy), r.Width, r.Height);
+                SetGraphNodePosition(kv.Key, moved);
+                SaveCustomPositionForActiveViewpoint(kv.Key, new Point(moved.Left, moved.Top));
+                PositionAllPortPlusBadges();
+                if (_currentReport != null) RedrawGraphEdges(_currentReport);
+                if (_refreshPopoutGraphCallback != null) _refreshPopoutGraphCallback();
+                return true;
             }
-            else
+            return false;
+        }
+
+        public LiveMapPopoutWindow OpenPopoutMapWindow()
+        {
+            if (_activePopoutWin != null && _activePopoutWin.IsLoaded)
             {
-                _maximizedCardId = inst.Id;
-                Button maxBtn = WidgetTheme.MakeTacticalButton("⤡", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(6, 1, 6, 1));
-                inst.ExpandToggleBtn.Template = maxBtn.Template;
-                double vw = WidgetTheme.ClampSafe(_workspaceScroll.ActualWidth - 2, 640, 3400);
-                double vh = WidgetTheme.ClampSafe(_workspaceScroll.ActualHeight - 2, 360, 2400);
-                for (int i = 0; i < _cards.Count; i++)
+                _activePopoutWin.Activate();
+                return _activePopoutWin;
+            }
+
+            Button popZoomBtn = WidgetTheme.MakeTacticalButton("100%", WidgetTheme.BrushCyan, WidgetTheme.BrushInputBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            popZoomBtn.MinHeight = 22;
+
+            Dictionary<string, Rect> popRects = new Dictionary<string, Rect>(StringComparer.OrdinalIgnoreCase);
+            Action syncPopout = null;
+
+            MapViewportCamera popCam = null;
+            popCam = new MapViewportCamera(
+                delegate
                 {
-                    CardInstance c = _cards[i];
-                    if (c.Id == inst.Id)
+                    double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+                    int cnt = 0;
+                    foreach (KeyValuePair<string, Rect> kv in popRects)
                     {
-                        c.Outer.Visibility = Visibility.Visible;
-                        Canvas.SetLeft(c.Outer, 0);
-                        Canvas.SetTop(c.Outer, 0);
-                        c.Outer.Width = vw;
-                        c.Outer.Height = vh;
-                        Panel.SetZIndex(c.Outer, 999);
+                        if (IsNodeHiddenByCollapse(kv.Key)) continue;
+                        cnt++;
+                        Rect r = kv.Value;
+                        if (r.Left < minX) minX = r.Left;
+                        if (r.Top - 20.0 < minY) minY = r.Top - 20.0;
+                        if (r.Right > maxX) maxX = r.Right;
+                        if (r.Bottom + 24.0 > maxY) maxY = r.Bottom + 24.0;
+                    }
+                    if (_activeViewpoint == ViewHostCoreOrbit && cnt > 0)
+                    {
+                        minX = Math.Min(minX, 130.0);
+                        minY = Math.Min(minY, 24.0);
+                        maxX = Math.Max(maxX, 1390.0);
+                        maxY = Math.Max(maxY, 1015.0);
+                    }
+                    else if (_activeViewpoint == ViewTieredFlow && cnt > 0)
+                    {
+                        minY = Math.Min(minY, 4.0);
+                    }
+                    if (cnt == 0 || minX >= maxX) return new Rect(0, 0, 760, 240);
+                    return new Rect(minX, minY, Math.Max(180.0, maxX - minX), Math.Max(90.0, maxY - minY));
+                },
+                delegate(Rect worldBox, bool additive)
+                {
+                    OnMarqueeSelectionCompleted(worldBox, additive);
+                    if (syncPopout != null) syncPopout();
+                },
+                delegate
+                {
+                    OnEmptyCanvasClicked();
+                    if (syncPopout != null) syncPopout();
+                },
+                delegate { if (popCam != null) popCam.FitToBounds(true); });
+            popCam.BindZoomReadoutButton(popZoomBtn);
+
+            StackPanel hdrCtrls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            // Viewpoint switcher pills directly inside the Full Screen Traffic Analysis header!
+            Button pTierBtn = WidgetTheme.MakeTacticalButton("⇄ Tiered", BrushGoldSelect, FrozenAlphaBrush(40, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2));
+            pTierBtn.MinHeight = 22;
+            pTierBtn.Margin = new Thickness(0, 0, 3, 0);
+            pTierBtn.Click += delegate { popCam.AutoFit = true; SwitchViewpoint(ViewTieredFlow); popCam.FitToBounds(true); };
+            hdrCtrls.Children.Add(pTierBtn);
+
+            Button pWaterBtn = WidgetTheme.MakeTacticalButton("⇣ Waterfall", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            pWaterBtn.MinHeight = 22;
+            pWaterBtn.Margin = new Thickness(0, 0, 3, 0);
+            pWaterBtn.Click += delegate { popCam.AutoFit = true; SwitchViewpoint(ViewWaterfall); popCam.FitToBounds(true); };
+            hdrCtrls.Children.Add(pWaterBtn);
+
+            Button pOrbitBtn = WidgetTheme.MakeTacticalButton("◎ Orbit", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            pOrbitBtn.MinHeight = 22;
+            pOrbitBtn.Margin = new Thickness(0, 0, 6, 0);
+            pOrbitBtn.Click += delegate { popCam.AutoFit = true; SwitchViewpoint(ViewHostCoreOrbit); popCam.FitToBounds(true); };
+            hdrCtrls.Children.Add(pOrbitBtn);
+
+            Action syncPopViewButtons = delegate
+            {
+                bool isT = (_activeViewpoint == ViewTieredFlow);
+                bool isW = (_activeViewpoint == ViewWaterfall);
+                bool isO = (_activeViewpoint == ViewHostCoreOrbit);
+
+                Button stT = isT
+                    ? WidgetTheme.MakeTacticalButton("⇄ Tiered", BrushGoldSelect, FrozenAlphaBrush(40, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2))
+                    : WidgetTheme.MakeTacticalButton("⇄ Tiered", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+                pTierBtn.Template = stT.Template;
+                pTierBtn.Foreground = isT ? BrushGoldSelect : WidgetTheme.BrushTextSecondary;
+
+                Button stW = isW
+                    ? WidgetTheme.MakeTacticalButton("⇣ Waterfall", BrushGoldSelect, FrozenAlphaBrush(40, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2))
+                    : WidgetTheme.MakeTacticalButton("⇣ Waterfall", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+                pWaterBtn.Template = stW.Template;
+                pWaterBtn.Foreground = isW ? BrushGoldSelect : WidgetTheme.BrushTextSecondary;
+
+                Button stO = isO
+                    ? WidgetTheme.MakeTacticalButton("◎ Orbit", BrushGoldSelect, FrozenAlphaBrush(40, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2))
+                    : WidgetTheme.MakeTacticalButton("◎ Orbit", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+                pOrbitBtn.Template = stO.Template;
+                pOrbitBtn.Foreground = isO ? BrushGoldSelect : WidgetTheme.BrushTextSecondary;
+            };
+
+            Button popMarqueeBtn = WidgetTheme.MakeTacticalButton("⬚ Select", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            popMarqueeBtn.MinHeight = 22;
+            popMarqueeBtn.Margin = new Thickness(0, 0, 4, 0);
+            popMarqueeBtn.ToolTip = "Toggle rubber-band marquee multi-card selection (or hold Shift + Left-Drag)";
+            popMarqueeBtn.Click += delegate
+            {
+                popCam.MarqueeModeEnabled = !popCam.MarqueeModeEnabled;
+                Button styled = popCam.MarqueeModeEnabled
+                    ? WidgetTheme.MakeTacticalButton("⬚ Select", BrushGoldSelect, FrozenAlphaBrush(42, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2))
+                    : WidgetTheme.MakeTacticalButton("⬚ Select", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+                popMarqueeBtn.Template = styled.Template;
+                popMarqueeBtn.Foreground = popCam.MarqueeModeEnabled ? BrushGoldSelect : WidgetTheme.BrushTextSecondary;
+            };
+            hdrCtrls.Children.Add(popMarqueeBtn);
+
+            Button popExpandAllBtn = WidgetTheme.MakeTacticalButton("Expand All", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            popExpandAllBtn.MinHeight = 22;
+            popExpandAllBtn.Margin = new Thickness(0, 0, 4, 0);
+            popExpandAllBtn.ToolTip = "Expand all tucked branches and cards";
+            popExpandAllBtn.Click += delegate
+            {
+                if (_collapsedNodeIds.Count > 0 || _collapsedIsolatedIds.Count > 0)
+                {
+                    _collapsedNodeIds.Clear();
+                    _collapsedIsolatedIds.Clear();
+                    SyncCollapsedGraphVisibility();
+                    popCam.FitToBounds(true);
+                }
+            };
+            hdrCtrls.Children.Add(popExpandAllBtn);
+
+            Button popResetBtn = WidgetTheme.MakeTacticalButton("↺ Reset Default", WidgetTheme.BrushAmberBright, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            popResetBtn.MinHeight = 22;
+            popResetBtn.Margin = new Thickness(0, 0, 6, 0);
+            popResetBtn.ToolTip = "Reset Flow Map to default Tiered Flow view, expand all folded cards, and restore default card sizes & positions";
+            popResetBtn.Click += delegate
+            {
+                popCam.MarqueeModeEnabled = false;
+                Button normalMarq = WidgetTheme.MakeTacticalButton("⬚ Select", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+                popMarqueeBtn.Template = normalMarq.Template;
+                popMarqueeBtn.Foreground = WidgetTheme.BrushTextSecondary;
+                popCam.AutoFit = true;
+                ResetMapToDefault();
+                popCam.FitToBounds(true);
+            };
+            hdrCtrls.Children.Add(popResetBtn);
+
+            Button zOut = WidgetTheme.MakeTacticalButton("−", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            zOut.MinHeight = 22;
+            zOut.Margin = new Thickness(0, 0, 3, 0);
+            zOut.Click += delegate { popCam.StepZoomPercent(-10, true); };
+            hdrCtrls.Children.Add(zOut);
+
+            popZoomBtn.Margin = new Thickness(0, 0, 3, 0);
+            popZoomBtn.Click += delegate { popCam.ResetZoomTo100(true); };
+            hdrCtrls.Children.Add(popZoomBtn);
+
+            Button zIn = WidgetTheme.MakeTacticalButton("+", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            zIn.MinHeight = 22;
+            zIn.Margin = new Thickness(0, 0, 4, 0);
+            zIn.Click += delegate { popCam.StepZoomPercent(10, true); };
+            hdrCtrls.Children.Add(zIn);
+
+            Button zFit = WidgetTheme.MakeTacticalButton("Fit", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(8, 2, 8, 2));
+            zFit.MinHeight = 22;
+            zFit.Click += delegate { popCam.FitToBounds(true); };
+            hdrCtrls.Children.Add(zFit);
+
+            Border bodyCard = new Border
+            {
+                Background = WidgetTheme.BrushCardBg,
+                BorderBrush = WidgetTheme.BrushBorderBright,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                ClipToBounds = true
+            };
+            Grid bodyGrid = new Grid();
+            bodyGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            bodyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            SetRow(popCam.ViewportHost, 0);
+            bodyGrid.Children.Add(popCam.ViewportHost);
+
+            // Floating Multi-Selection Action Bar inside Full Screen Window
+            TextBlock popSelCountTxt = WidgetTheme.MakeSingleLineText("1 selected", 10.4, FontWeights.Bold, BrushGoldSelect, WidgetTheme.FontMono);
+            popSelCountTxt.Margin = new Thickness(2, 0, 8, 0);
+            popSelCountTxt.VerticalAlignment = VerticalAlignment.Center;
+
+            Button popIsoBtn = WidgetTheme.MakeTacticalButton("Isolate", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(7, 2, 7, 2));
+            popIsoBtn.MinHeight = 21;
+            popIsoBtn.Margin = new Thickness(0, 0, 4, 0);
+
+            Button popInspectBtn = WidgetTheme.MakeTacticalButton("Inspect", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(7, 2, 7, 2));
+            popInspectBtn.MinHeight = 21;
+            popInspectBtn.Margin = new Thickness(0, 0, 4, 0);
+
+            Button popAlignRowBtn = WidgetTheme.MakeTacticalButton("Align Row", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            popAlignRowBtn.MinHeight = 21;
+            popAlignRowBtn.Margin = new Thickness(0, 0, 4, 0);
+            popAlignRowBtn.Click += delegate { popCam.AutoFit = false; AlignSelectedNodesRow(); };
+
+            Button popAlignColBtn = WidgetTheme.MakeTacticalButton("Align Col", WidgetTheme.BrushTextPrimary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(7, 2, 7, 2));
+            popAlignColBtn.MinHeight = 21;
+            popAlignColBtn.Margin = new Thickness(0, 0, 4, 0);
+            popAlignColBtn.Click += delegate { popCam.AutoFit = false; AlignSelectedNodesColumn(); };
+
+            Button popCollapseBtn = WidgetTheme.MakeTacticalButton("Collapse", WidgetTheme.BrushAmberBright, WidgetTheme.BrushAmberDim, WidgetTheme.BrushAmber, new Thickness(7, 2, 7, 2));
+            popCollapseBtn.MinHeight = 21;
+            popCollapseBtn.Margin = new Thickness(0, 0, 4, 0);
+            popCollapseBtn.Click += delegate { CollapseSelectedNodes(); if (syncPopout != null) syncPopout(); };
+
+            Button popClearSelBtn = WidgetTheme.MakeTacticalButton("✕", WidgetTheme.BrushTextSecondary, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushBorder, new Thickness(6, 2, 6, 2));
+            popClearSelBtn.MinHeight = 21;
+            popClearSelBtn.Click += delegate { ClearNodeSelection(); if (syncPopout != null) syncPopout(); };
+
+            StackPanel popSelRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            popSelRow.Children.Add(popSelCountTxt);
+            popSelRow.Children.Add(popIsoBtn);
+            popSelRow.Children.Add(popInspectBtn);
+            popSelRow.Children.Add(popAlignRowBtn);
+            popSelRow.Children.Add(popAlignColBtn);
+            popSelRow.Children.Add(popCollapseBtn);
+            popSelRow.Children.Add(popClearSelBtn);
+
+            Border popSelBar = new Border
+            {
+                Background = FrozenAlphaBrush(232, 9, 14, 24),
+                BorderBrush = BrushGoldSelect,
+                BorderThickness = new Thickness(1.3),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(8, 4, 6, 4),
+                Margin = new Thickness(12, 10, 12, 0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Visibility = Visibility.Collapsed,
+                Child = popSelRow
+            };
+            Panel.SetZIndex(popSelBar, 220);
+            SetRow(popSelBar, 0);
+            bodyGrid.Children.Add(popSelBar);
+
+            Border legStrip = new Border
+            {
+                Background = WidgetTheme.BrushHeaderBg,
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(10, 5, 10, 5)
+            };
+            WrapPanel legWrap = new WrapPanel();
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(245, 158, 11), "Source / Parent"));
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(225, 29, 72), "Investigated Process"));
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(16, 185, 129), "Website Visited"));
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(234, 179, 8), "Ad / Iframe"));
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(139, 92, 246), "Registry"));
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(234, 88, 12), "Child Binary"));
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(244, 63, 94), "Blocked"));
+            legWrap.Children.Add(MakeLegendSwatch(Color.FromRgb(56, 189, 248), "Allowed / FVEY"));
+            legStrip.Child = legWrap;
+            SetRow(legStrip, 1);
+            bodyGrid.Children.Add(legStrip);
+            bodyCard.Child = bodyGrid;
+
+            LiveMapPopoutWindow win = null;
+
+            popIsoBtn.Click += delegate
+            {
+                _isolateSelectedSubgraph = !_isolateSelectedSubgraph;
+                UpdateSelectionVisuals();
+                if (syncPopout != null) syncPopout();
+            };
+
+            popInspectBtn.Click += delegate
+            {
+                string id = _primarySelectedNodeId;
+                if (string.IsNullOrEmpty(id))
+                {
+                    foreach (string s in _selectedNodeIds) { id = s; break; }
+                }
+                ForensicGraphNode fn;
+                if (!string.IsNullOrEmpty(id) && _graphNodeLookup.TryGetValue(id, out fn) && win != null)
+                {
+                    OpenForensicNodeModalInPopout(win, fn);
+                }
+            };
+
+            Action updatePopSelUi = delegate
+            {
+                int sc = _selectedNodeIds.Count;
+                if (sc > 0)
+                {
+                    popSelCountTxt.Text = sc == 1 ? "1 selected" : (sc + " selected");
+                    popAlignRowBtn.Visibility = sc >= 2 ? Visibility.Visible : Visibility.Collapsed;
+                    popAlignColBtn.Visibility = sc >= 2 ? Visibility.Visible : Visibility.Collapsed;
+                    Button isoSt = _isolateSelectedSubgraph
+                        ? WidgetTheme.MakeTacticalButton("Isolate ●", BrushGoldSelect, FrozenAlphaBrush(44, 250, 204, 21), BrushGoldSelect, new Thickness(7, 2, 7, 2))
+                        : WidgetTheme.MakeTacticalButton("Isolate", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(7, 2, 7, 2));
+                    popIsoBtn.Template = isoSt.Template;
+                    popIsoBtn.Foreground = _isolateSelectedSubgraph ? BrushGoldSelect : WidgetTheme.BrushCyan;
+                    popSelBar.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    popSelBar.Visibility = Visibility.Collapsed;
+                }
+            };
+
+            syncPopout = delegate
+            {
+                if (win != null && win.IsMouseCaptureWithin) return;
+                syncPopViewButtons();
+                if (win != null)
+                {
+                    string procTitle = (_currentReport != null && !string.IsNullOrEmpty(_currentReport.ProcessName))
+                        ? (_currentReport.ProcessName + " · PID " + _currentReport.ProcessId)
+                        : "Process Flow";
+                    win.SetHeaderTitle("Traffic Analysis Flow Map (" + procTitle + " · " + _activeViewpoint + ")");
+                }
+                RenderInteractivePopoutForensicsStage(win, popCam, popRects, updatePopSelUi);
+                updatePopSelUi();
+                if (popCam.AutoFit)
+                {
+                    popCam.FitToBounds(false);
+                }
+            };
+            _refreshPopoutGraphCallback = syncPopout;
+
+            string titleLabel = (_currentReport != null && !string.IsNullOrEmpty(_currentReport.ProcessName))
+                ? ("Traffic Analysis Flow Graph — " + _currentReport.ProcessName + " (PID " + _currentReport.ProcessId + ")")
+                : "Traffic Analysis Flow Graph";
+
+            win = new LiveMapPopoutWindow(
+                _baseDir,
+                titleLabel,
+                hdrCtrls,
+                bodyCard,
+                delegate(bool isManualSync)
+                {
+                    if (isManualSync && _currentReport != null && _requestInvestigation != null)
+                    {
+                        _requestInvestigation(_currentReport.ProcessId, _currentReport.ProcessName, _currentReport.ExecutablePath);
                     }
                     else
                     {
-                        c.Outer.Visibility = Visibility.Collapsed;
+                        syncPopout();
                     }
-                }
-                _workspaceCanvas.Width = vw;
-                _workspaceCanvas.Height = vh;
-            }
-            if (inst.Id == "card_graph")
-            {
-                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate { FitGraphToCardViewport(); }));
-            }
-        }
-
-        private void BringCardToFront(CardInstance inst, bool save)
-        {
-            _topZCounter++;
-            inst.ZIndex = _topZCounter;
-            Panel.SetZIndex(inst.Outer, inst.ZIndex);
-            if (save) PersistCardLayout();
-        }
-
-        private void LoadOrInitializeCardLayout()
-        {
-            List<ForensicCardPlacement> saved = ForensicsLayoutStore.Load(_customLayoutPath);
-            if (saved != null && saved.Count > 0)
-            {
-                _hasLoadedSavedLayout = true;
-                int maxZ = _topZCounter;
-                for (int i = 0; i < saved.Count; i++)
+                },
+                delegate(KeyEventArgs ke)
                 {
-                    ForensicCardPlacement p = saved[i];
-                    if (p == null || string.IsNullOrEmpty(p.CardId)) continue;
-                    CardInstance inst;
-                    if (_cardMap.TryGetValue(p.CardId, out inst))
+                    if (ke.Key == Key.Escape && (_selectedNodeIds.Count > 0 || _isolateSelectedSubgraph))
                     {
-                        inst.X = WidgetTheme.ClampSafe(p.X, 0, 3200);
-                        inst.Y = WidgetTheme.ClampSafe(p.Y, 0, 2200);
-                        inst.Width = WidgetTheme.ClampSafe(p.Width, inst.MinW, 3400);
-                        inst.Height = WidgetTheme.ClampSafe(p.Height, inst.MinH, 2400);
-                        inst.ZIndex = p.ZIndex > 0 ? p.ZIndex : inst.ZIndex;
-                        if (inst.ZIndex > maxZ) maxZ = inst.ZIndex;
-
-                        Canvas.SetLeft(inst.Outer, inst.X);
-                        Canvas.SetTop(inst.Outer, inst.Y);
-                        inst.Outer.Width = inst.Width;
-                        inst.Outer.Height = inst.Height;
-                        Panel.SetZIndex(inst.Outer, inst.ZIndex);
+                        ClearNodeSelection();
+                        syncPopout();
+                        ke.Handled = true;
+                        return true;
                     }
+                    return popCam.HandleShortcutKey(ke);
+                },
+                true);
+
+            win.Closed += delegate
+            {
+                if (_activePopoutWin == win)
+                {
+                    _activePopoutWin = null;
+                    _refreshPopoutGraphCallback = null;
+                    _lastPopoutInteractiveNodeCount = 0;
                 }
-                _topZCounter = maxZ + 1;
-                UpdateWorkspaceBounds();
-            }
+            };
+
+            _activePopoutWin = win;
+            syncPopout();
+            win.Show();
+            win.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            {
+                popCam.FitToBounds(false);
+            }));
+            return win;
         }
 
-        private void OnWorkspaceHostSizeChanged(object sender, SizeChangedEventArgs e)
+        private void OpenForensicNodeModalInPopout(LiveMapPopoutWindow popWin, ForensicGraphNode node)
         {
-            if (_maximizedCardId != null)
+            if (popWin == null || node == null) return;
+            Brush bg, border, titleFg, subFg, calloutFg;
+            CornerRadius rad;
+            ResolveForensicNodePalette(node, out bg, out border, out titleFg, out subFg, out calloutFg, out rad);
+
+            string body = !string.IsNullOrEmpty(node.FullDetailsText)
+                ? node.FullDetailsText
+                : ((node.DetailLine1 ?? "") + "\n" + (node.DetailLine2 ?? ""));
+
+            string actLabel = null;
+            Action act = null;
+            if (node.Pid > 0 && node.Kind != "Target" && _requestInvestigation != null)
             {
-                CardInstance maxInst;
-                if (_cardMap.TryGetValue(_maximizedCardId, out maxInst))
+                int pivPid = node.Pid;
+                string pivName = node.Title ?? "";
+                int pr = pivName.IndexOf('(');
+                if (pr > 0) pivName = pivName.Substring(0, pr).Trim();
+                actLabel = "Pivot to " + pivName + " (PID " + pivPid + ")";
+                act = delegate
                 {
-                    double vw = WidgetTheme.ClampSafe(_workspaceScroll.ActualWidth - 2, 640, 3400);
-                    double vh = WidgetTheme.ClampSafe(_workspaceScroll.ActualHeight - 2, 360, 2400);
-                    maxInst.Outer.Width = vw;
-                    maxInst.Outer.Height = vh;
-                    _workspaceCanvas.Width = vw;
-                    _workspaceCanvas.Height = vh;
-                }
+                    SetSearchTargetDisplay(pivPid, pivName, "");
+                    _requestInvestigation(pivPid, pivName, "");
+                };
+            }
+
+            popWin.ShowNodeInspectionModal(
+                node.Callout ?? "TRAFFIC ANALYSIS FLOW CARD",
+                node.Title ?? "—",
+                node.Subtitle ?? "",
+                body,
+                bg,
+                border,
+                subFg,
+                calloutFg,
+                actLabel,
+                act);
+        }
+
+        private void RenderInteractivePopoutForensicsStage(
+            LiveMapPopoutWindow popWin,
+            MapViewportCamera targetCam,
+            Dictionary<string, Rect> targetRects,
+            Action updatePopSelectionBar)
+        {
+            targetCam.BackdropLayer.Children.Clear();
+            targetCam.EdgeLayer.Children.Clear();
+            targetCam.NodeLayer.Children.Clear();
+            targetRects.Clear();
+            _lastPopoutInteractiveNodeCount = 0;
+
+            if (_currentReport == null || _currentReport.GraphNodes == null || _currentReport.GraphNodes.Count == 0)
+            {
                 return;
             }
-            EnsureInitialFitIfNeeded();
-        }
 
-        private void EnsureInitialFitIfNeeded()
-        {
-            if (!_hasLoadedSavedLayout && !_initialProportionalFitApplied && ActualWidth >= 700 && ActualHeight >= 300)
+            RenderActiveViewpointBackdropsOn(targetCam.BackdropLayer, _currentReport);
+
+            Dictionary<string, Border> popBoxes = new Dictionary<string, Border>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, PortPlusBadgeInfo> popPortBadges = new Dictionary<string, PortPlusBadgeInfo>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> focusSet = (_isolateSelectedSubgraph && _selectedNodeIds.Count > 0)
+                ? BuildIsolatedConnectedNodeSet()
+                : null;
+
+            Action positionPopBadges = delegate
             {
-                _initialProportionalFitApplied = true;
-                _workspaceCanvas.Width = 10;
-                _workspaceCanvas.Height = 10;
-                _workspaceScroll.UpdateLayout();
-                Size clean = GetCleanWorkspaceViewportSize();
-                ApplyInitialProportionalLayout(clean.Width, clean.Height);
-                PersistCardLayout();
-                _workspaceScroll.UpdateLayout();
-                CompactAndFitGraphToViewport();
-            }
-            else
-            {
-                UpdateWorkspaceBounds();
-            }
-        }
-
-        private void ApplyInitialProportionalLayout(double availW, double availH)
-        {
-            double w = WidgetTheme.ClampSafe(Math.Floor(availW), 780, 3000);
-            double h = WidgetTheme.ClampSafe(Math.Floor(availH), 390, 2000);
-            double gap = CardGapPx;
-            double halfW = Math.Floor((w - gap) / 2.0);
-
-            double hGraph = Math.Floor(WidgetTheme.ClampSafe(h * 0.50, 185, 420));
-            double rem = h - hGraph - (gap * 2);
-            double hMid = Math.Floor(WidgetTheme.ClampSafe(rem * 0.50, 110, 230));
-            double hBot = Math.Max(104, Math.Floor(rem - hMid));
-            if (hGraph + hMid + hBot + (gap * 2) > h)
-            {
-                hGraph = Math.Max(165, Math.Floor(h - hMid - hBot - (gap * 2)));
-            }
-
-            double wBot1 = Math.Floor((w - (gap * 2)) * 0.29);
-            double wBot2 = Math.Floor((w - (gap * 2)) * 0.29);
-            double wBot3 = Math.Max(320, w - wBot1 - wBot2 - (gap * 2));
-            if (wBot1 + wBot2 + wBot3 + (gap * 2) > w)
-            {
-                double shrink = (wBot1 + wBot2 + wBot3 + (gap * 2)) - w;
-                wBot1 = Math.Max(240, wBot1 - Math.Ceiling(shrink * 0.5));
-                wBot2 = Math.Max(240, w - wBot1 - wBot3 - (gap * 2));
-            }
-
-            SetCardRect("card_graph", 0, 0, w, hGraph);
-            SetCardRect("card_lineage", 0, hGraph + gap, halfW, hMid);
-            SetCardRect("card_provenance", halfW + gap, hGraph + gap, w - halfW - gap, hMid);
-            SetCardRect("card_registry", 0, hGraph + hMid + (gap * 2), wBot1, hBot);
-            SetCardRect("card_history", wBot1 + gap, hGraph + hMid + (gap * 2), wBot2, hBot);
-            SetCardRect("card_browser_urls", wBot1 + wBot2 + (gap * 2), hGraph + hMid + (gap * 2), wBot3, hBot);
-            UpdateWorkspaceBounds();
-        }
-
-        private void SetCardRect(string id, double x, double y, double w, double h)
-        {
-            CardInstance c;
-            if (!_cardMap.TryGetValue(id, out c)) return;
-            c.X = x;
-            c.Y = y;
-            c.Width = WidgetTheme.ClampSafe(w, c.MinW, 3400);
-            c.Height = WidgetTheme.ClampSafe(h, c.MinH, 2400);
-            Canvas.SetLeft(c.Outer, c.X);
-            Canvas.SetTop(c.Outer, c.Y);
-            c.Outer.Width = c.Width;
-            c.Outer.Height = c.Height;
-        }
-
-        private void UpdateWorkspaceBounds()
-        {
-            double maxRight = 0;
-            double maxBottom = 0;
-            for (int i = 0; i < _cards.Count; i++)
-            {
-                CardInstance c = _cards[i];
-                if (c.Outer.Visibility != Visibility.Visible) continue;
-                if (c.X + c.Width > maxRight) maxRight = c.X + c.Width;
-                if (c.Y + c.Height > maxBottom) maxBottom = c.Y + c.Height;
-            }
-            _workspaceCanvas.Width = Math.Max(400, maxRight);
-            _workspaceCanvas.Height = Math.Max(260, maxBottom);
-        }
-
-        public void PersistCardLayout()
-        {
-            _hasLoadedSavedLayout = true;
-            List<ForensicCardPlacement> list = new List<ForensicCardPlacement>(_cards.Count);
-            for (int i = 0; i < _cards.Count; i++)
-            {
-                CardInstance c = _cards[i];
-                list.Add(new ForensicCardPlacement
+                foreach (KeyValuePair<string, PortPlusBadgeInfo> kv in popPortBadges)
                 {
-                    CardId = c.Id,
-                    X = c.X,
-                    Y = c.Y,
-                    Width = c.Width,
-                    Height = c.Height,
-                    ZIndex = c.ZIndex
+                    PortPlusBadgeInfo info = kv.Value;
+                    if (info == null || info.Pill == null || info.Pill.Visibility != Visibility.Visible) continue;
+                    Rect pr;
+                    if (!targetRects.TryGetValue(kv.Key, out pr)) continue;
+                    double estW = info.Label.Text.Length <= 1 ? 24.0 : (18.0 + (info.Label.Text.Length * 7.2));
+                    if (info.HorizontalPort)
+                    {
+                        Canvas.SetLeft(info.Pill, Math.Round(pr.Right - 6.0));
+                        Canvas.SetTop(info.Pill, Math.Round(pr.Top + (pr.Height * 0.5) - 11.0));
+                    }
+                    else
+                    {
+                        Canvas.SetLeft(info.Pill, Math.Round(pr.Left + (pr.Width * 0.5) - (estW * 0.5)));
+                        Canvas.SetTop(info.Pill, Math.Round(pr.Bottom - 7.0));
+                    }
+                }
+            };
+
+            for (int i = 0; i < _currentReport.GraphNodes.Count; i++)
+            {
+                ForensicGraphNode n = _currentReport.GraphNodes[i];
+                if (n == null || string.IsNullOrEmpty(n.Id) || IsNodeHiddenByCollapse(n.Id)) continue;
+                Rect r;
+                if (!_liveNodeRects.TryGetValue(n.Id, out r)) continue;
+                targetRects[n.Id] = r;
+
+                string capturedId = n.Id;
+                ForensicGraphNode capturedNode = n;
+
+                if (_collapsedIsolatedIds.Contains(n.Id))
+                {
+                    Border pillBox = new Border
+                    {
+                        Width = r.Width,
+                        Height = 30.0,
+                        Background = BrushGoldPortFill,
+                        BorderBrush = BrushGoldSelect,
+                        BorderThickness = new Thickness(1.6),
+                        CornerRadius = new CornerRadius(15),
+                        Padding = new Thickness(10, 3, 10, 3),
+                        Cursor = Cursors.Hand,
+                        ToolTip = "Isolated collapsed probe: " + (n.Title ?? n.Id) + " — Click [+] to expand"
+                    };
+                    StackPanel isoRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    isoRow.Children.Add(WidgetTheme.MakeSingleLineText("+  ", 12.0, FontWeights.Bold, BrushGoldSelect, WidgetTheme.FontMono));
+                    isoRow.Children.Add(WidgetTheme.MakeSingleLineText(n.Title ?? "Collapsed Probe", 10.6, FontWeights.SemiBold, Brushes.White, WidgetTheme.FontMono));
+                    pillBox.Child = isoRow;
+                    pillBox.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                    {
+                        e.Handled = true;
+                        _collapsedIsolatedIds.Remove(capturedId);
+                        if (_currentReport != null) RenderTopDownFlowGraph(_currentReport);
+                        if (_refreshPopoutGraphCallback != null) _refreshPopoutGraphCallback();
+                    };
+                    Canvas.SetLeft(pillBox, r.Left);
+                    Canvas.SetTop(pillBox, r.Top);
+                    targetCam.NodeLayer.Children.Add(pillBox);
+                    popBoxes[n.Id] = pillBox;
+                    _lastPopoutInteractiveNodeCount++;
+                    continue;
+                }
+
+                Brush bg, border, titleFg, subFg, calloutFg;
+                CornerRadius rad;
+                ResolveForensicNodePalette(n, out bg, out border, out titleFg, out subFg, out calloutFg, out rad);
+                double normalThick = n.Kind == "Target" ? 2.0 : 1.4;
+                bool isSel = _selectedNodeIds.Contains(n.Id);
+
+                Border box = new Border
+                {
+                    Width = r.Width,
+                    Height = r.Height,
+                    Background = bg,
+                    BorderBrush = isSel ? BrushGoldSelect : border,
+                    BorderThickness = new Thickness(isSel ? 2.4 : normalThick),
+                    CornerRadius = rad,
+                    Padding = new Thickness(0),
+                    ClipToBounds = true,
+                    Cursor = Cursors.Hand,
+                    Opacity = (focusSet == null || focusSet.Contains(n.Id)) ? 1.0 : 0.22,
+                    ToolTip = "Drag to move (8px magnetic snap) · Click to select/inspect · Ctrl+Click multi-select · [−] tucks into [+] port · Right-click for forensic actions"
+                };
+
+                bool isPointerDown = false;
+                bool hasDragged = false;
+                bool wasAlreadySingleSelected = false;
+                Point downVpPt = new Point();
+                Point dragStartWorldPt = new Point();
+                Dictionary<string, Rect> groupStartRects = new Dictionary<string, Rect>(StringComparer.OrdinalIgnoreCase);
+                bool canPivot = (n.Pid > 0 && n.Kind != "Target" && _requestInvestigation != null);
+                int pivotPid = n.Pid;
+                string pivotTitle = n.Title ?? "";
+
+                box.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    bool ctrlHeld = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+                    bool shiftHeld = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+
+                    if (e.ClickCount == 2)
+                    {
+                        isPointerDown = false;
+                        if (canPivot)
+                        {
+                            string cleanName = pivotTitle;
+                            int paren = cleanName.IndexOf('(');
+                            if (paren > 0) cleanName = cleanName.Substring(0, paren).Trim();
+                            SetSearchTargetDisplay(pivotPid, cleanName, "");
+                            _requestInvestigation(pivotPid, cleanName, "");
+                        }
+                        else if (popWin != null)
+                        {
+                            OpenForensicNodeModalInPopout(popWin, capturedNode);
+                        }
+                        return;
+                    }
+
+                    if (ctrlHeld || shiftHeld)
+                    {
+                        if (_selectedNodeIds.Contains(capturedId))
+                        {
+                            _selectedNodeIds.Remove(capturedId);
+                            if (string.Equals(_primarySelectedNodeId, capturedId, StringComparison.OrdinalIgnoreCase))
+                                _primarySelectedNodeId = null;
+                        }
+                        else
+                        {
+                            _selectedNodeIds.Add(capturedId);
+                            _primarySelectedNodeId = capturedId;
+                        }
+                        UpdateSelectionVisuals();
+                        if (_refreshPopoutGraphCallback != null) _refreshPopoutGraphCallback();
+                        return;
+                    }
+
+                    wasAlreadySingleSelected = (_selectedNodeIds.Count == 1 && _selectedNodeIds.Contains(capturedId));
+                    if (!_selectedNodeIds.Contains(capturedId))
+                    {
+                        _selectedNodeIds.Clear();
+                        _selectedNodeIds.Add(capturedId);
+                        _primarySelectedNodeId = capturedId;
+                        UpdateSelectionVisuals();
+                        foreach (KeyValuePair<string, Border> bkv in popBoxes)
+                        {
+                            bool selNow = _selectedNodeIds.Contains(bkv.Key);
+                            Brush nb;
+                            double nt;
+                            if (selNow)
+                            {
+                                bkv.Value.BorderBrush = BrushGoldSelect;
+                                bkv.Value.BorderThickness = new Thickness(2.4);
+                            }
+                            else
+                            {
+                                if (_liveNodeNormalBorders.TryGetValue(bkv.Key, out nb)) bkv.Value.BorderBrush = nb;
+                                if (_liveNodeNormalThickness.TryGetValue(bkv.Key, out nt)) bkv.Value.BorderThickness = new Thickness(nt);
+                            }
+                        }
+                        if (updatePopSelectionBar != null) updatePopSelectionBar();
+                    }
+                    else
+                    {
+                        _primarySelectedNodeId = capturedId;
+                    }
+
+                    isPointerDown = true;
+                    hasDragged = false;
+                    downVpPt = e.GetPosition(targetCam.ViewportHost);
+                    dragStartWorldPt = targetCam.ScreenToWorld(downVpPt);
+
+                    groupStartRects.Clear();
+                    foreach (string selId in _selectedNodeIds)
+                    {
+                        Rect sr;
+                        if (targetRects.TryGetValue(selId, out sr)) groupStartRects[selId] = sr;
+                    }
+                    if (!groupStartRects.ContainsKey(capturedId))
+                    {
+                        groupStartRects[capturedId] = targetRects[capturedId];
+                    }
+
+                    Panel.SetZIndex(box, 95);
+                    box.CaptureMouse();
+                };
+
+                box.MouseMove += delegate(object s, MouseEventArgs e)
+                {
+                    if (!isPointerDown) return;
+                    Point curVp = e.GetPosition(targetCam.ViewportHost);
+                    if (!hasDragged)
+                    {
+                        if ((curVp - downVpPt).Length < 5.0) return;
+                        hasDragged = true;
+                        targetCam.AutoFit = false;
+                        _camera.AutoFit = false;
+                        box.Cursor = Cursors.SizeAll;
+                    }
+
+                    Point curWorld = targetCam.ScreenToWorld(curVp);
+                    double rawDx = curWorld.X - dragStartWorldPt.X;
+                    double rawDy = curWorld.Y - dragStartWorldPt.Y;
+
+                    Rect anchorStart = groupStartRects[capturedId];
+                    double snappedLeft, snappedTop;
+                    double? guideX, guideY;
+                    ComputeMagneticNodeSnap(
+                        capturedId,
+                        new Rect(anchorStart.Left + rawDx, anchorStart.Top + rawDy, anchorStart.Width, anchorStart.Height),
+                        out snappedLeft,
+                        out snappedTop,
+                        out guideX,
+                        out guideY);
+
+                    double finalDx = snappedLeft - anchorStart.Left;
+                    double finalDy = snappedTop - anchorStart.Top;
+
+                    foreach (KeyValuePair<string, Rect> kv in groupStartRects)
+                    {
+                        Rect sr = kv.Value;
+                        Rect moved = new Rect(Math.Round(sr.Left + finalDx), Math.Round(sr.Top + finalDy), sr.Width, sr.Height);
+                        targetRects[kv.Key] = moved;
+                        SetGraphNodePosition(kv.Key, moved);
+                        Border pb;
+                        if (popBoxes.TryGetValue(kv.Key, out pb))
+                        {
+                            Canvas.SetLeft(pb, moved.Left);
+                            Canvas.SetTop(pb, moved.Top);
+                        }
+                    }
+
+                    targetCam.ShowSnapGuides(guideX, guideY, ComputeVisibleWorldBounds());
+                    positionPopBadges();
+                    HashSet<string> curFocus = (_isolateSelectedSubgraph && _selectedNodeIds.Count > 0)
+                        ? BuildIsolatedConnectedNodeSet()
+                        : null;
+                    DrawEdgesOnCanvas(targetCam.EdgeLayer, _currentReport, targetRects, curFocus);
+                };
+
+                box.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (!isPointerDown) return;
+                    isPointerDown = false;
+                    box.ReleaseMouseCapture();
+                    targetCam.HideSnapGuides();
+                    box.Cursor = Cursors.Hand;
+                    Panel.SetZIndex(box, 20);
+                    e.Handled = true;
+
+                    if (hasDragged)
+                    {
+                        foreach (string movedId in groupStartRects.Keys)
+                        {
+                            Rect mr;
+                            if (targetRects.TryGetValue(movedId, out mr))
+                            {
+                                SaveCustomPositionForActiveViewpoint(movedId, new Point(mr.Left, mr.Top));
+                            }
+                        }
+                        PositionAllPortPlusBadges();
+                        RedrawGraphEdges(_currentReport);
+                    }
+                    else if (wasAlreadySingleSelected && !targetCam.MarqueeModeEnabled && popWin != null)
+                    {
+                        OpenForensicNodeModalInPopout(popWin, capturedNode);
+                    }
+                };
+
+                box.MouseRightButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+                box.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    OpenNodeCollapseExpandContextMenu(capturedNode, box, popWin);
+                };
+
+                Grid cardHost = new Grid();
+                Grid inner = new Grid { Margin = new Thickness(10, 5, 8, 5), ClipToBounds = true };
+                inner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                inner.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+                Grid topHdr = new Grid();
+                topHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                topHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                StackPanel hdrTextCol = new StackPanel();
+                if (!string.IsNullOrEmpty(n.Callout))
+                {
+                    hdrTextCol.Children.Add(WidgetTheme.MakeSingleLineText(n.Callout.ToUpperInvariant(), 8.5, FontWeights.Bold, calloutFg, WidgetTheme.FontMono));
+                }
+                TextBlock tTitle = WidgetTheme.MakeSingleLineText(n.Title ?? "—", 11.4, FontWeights.Bold, titleFg, WidgetTheme.FontMono);
+                hdrTextCol.Children.Add(tTitle);
+                SetColumn(hdrTextCol, 0);
+                topHdr.Children.Add(hdrTextCol);
+
+                TextBlock collapseGlyph = new TextBlock
+                {
+                    Text = "−",
+                    FontFamily = WidgetTheme.FontMono,
+                    FontSize = 11.0,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = WidgetTheme.BrushTextSecondary,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, -1, 0, 0)
+                };
+                Border collapseBtn = new Border
+                {
+                    Width = 18,
+                    Height = 16,
+                    Background = WidgetTheme.BrushInputBg,
+                    BorderBrush = WidgetTheme.BrushBorder,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(3.5),
+                    Margin = new Thickness(6, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Cursor = Cursors.Hand,
+                    ToolTip = "Collapse into glowing [+] connector port",
+                    Child = collapseGlyph
+                };
+                Brush normalBorder = border;
+                collapseBtn.MouseEnter += delegate { collapseBtn.BorderBrush = normalBorder; collapseGlyph.Foreground = Brushes.White; };
+                collapseBtn.MouseLeave += delegate { collapseBtn.BorderBrush = WidgetTheme.BrushBorder; collapseGlyph.Foreground = WidgetTheme.BrushTextSecondary; };
+                collapseBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    CollapseGraphNodeLeg(capturedId);
+                };
+                collapseBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+                SetColumn(collapseBtn, 1);
+                topHdr.Children.Add(collapseBtn);
+
+                SetRow(topHdr, 0);
+                inner.Children.Add(topHdr);
+
+                StackPanel detailStack = new StackPanel { VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1.5, 4, 0) };
+                bool startTall = r.Height >= 88.0;
+                TextBlock tSub = null, d1 = null, d2 = null;
+                if (!string.IsNullOrEmpty(n.Subtitle))
+                {
+                    tSub = WidgetTheme.MakeSingleLineText(n.Subtitle, 10.2, FontWeights.SemiBold, subFg, WidgetTheme.FontUi);
+                    if (startTall) tSub.TextWrapping = TextWrapping.Wrap;
+                    detailStack.Children.Add(tSub);
+                }
+                if (!string.IsNullOrEmpty(n.DetailLine1))
+                {
+                    d1 = WidgetTheme.MakeSingleLineText(n.DetailLine1, 9.8, FontWeights.Normal, FrozenBrush(168, 184, 202), WidgetTheme.FontMono);
+                    if (startTall) d1.TextWrapping = TextWrapping.Wrap;
+                    detailStack.Children.Add(d1);
+                }
+                if (!string.IsNullOrEmpty(n.DetailLine2))
+                {
+                    d2 = WidgetTheme.MakeSingleLineText(n.DetailLine2, 9.8, FontWeights.Normal, FrozenBrush(142, 160, 180), WidgetTheme.FontMono);
+                    if (startTall) d2.TextWrapping = TextWrapping.Wrap;
+                    detailStack.Children.Add(d2);
+                }
+                SetRow(detailStack, 1);
+                inner.Children.Add(detailStack);
+                cardHost.Children.Add(inner);
+
+                // Corner resize grip inside Full Screen
+                Grid cornerResizeHost = new Grid
+                {
+                    Width = 13,
+                    Height = 13,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Bottom
+                };
+                cornerResizeHost.Children.Add(new TextBlock
+                {
+                    Text = "◢",
+                    FontFamily = WidgetTheme.FontMono,
+                    FontSize = 8.5,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = subFg,
+                    Opacity = 0.55,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    Margin = new Thickness(0, 0, 2, 1),
+                    IsHitTestVisible = false
                 });
+                Thumb cornerThumb = new Thumb
+                {
+                    Opacity = 0.01,
+                    Background = Brushes.Transparent,
+                    Cursor = Cursors.SizeNWSE,
+                    ToolTip = "Drag corner to resize card"
+                };
+                double rawW = r.Width;
+                double rawH = r.Height;
+                cornerThumb.DragStarted += delegate
+                {
+                    targetCam.AutoFit = false;
+                    _camera.AutoFit = false;
+                    Rect cr = targetRects[capturedId];
+                    rawW = cr.Width;
+                    rawH = cr.Height;
+                    Panel.SetZIndex(box, 110);
+                };
+                cornerThumb.DragDelta += delegate(object s, DragDeltaEventArgs e)
+                {
+                    rawW = WidgetTheme.ClampSafe(rawW + e.HorizontalChange, 150.0, 960.0);
+                    rawH = WidgetTheme.ClampSafe(rawH + e.VerticalChange, 38.0, 560.0);
+                    double nw = Math.Round(rawW);
+                    double nh = Math.Round(rawH);
+                    box.Width = nw;
+                    box.Height = nh;
+                    Rect cr = targetRects[capturedId];
+                    Rect nextR = new Rect(cr.Left, cr.Top, nw, nh);
+                    targetRects[capturedId] = nextR;
+                    ResizeGraphNodeCard(capturedId, nw, nh);
+                    bool wrap = nh >= 84.0;
+                    if (tSub != null) tSub.TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
+                    if (d1 != null) d1.TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
+                    if (d2 != null) d2.TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap;
+                    positionPopBadges();
+                    DrawEdgesOnCanvas(targetCam.EdgeLayer, _currentReport, targetRects, focusSet);
+                };
+                cornerThumb.DragCompleted += delegate
+                {
+                    Panel.SetZIndex(box, 20);
+                };
+                cornerResizeHost.Children.Add(cornerThumb);
+                cardHost.Children.Add(cornerResizeHost);
+
+                box.Child = cardHost;
+                Canvas.SetLeft(box, r.Left);
+                Canvas.SetTop(box, r.Top);
+                Panel.SetZIndex(box, 20);
+                targetCam.NodeLayer.Children.Add(box);
+                popBoxes[n.Id] = box;
+                _lastPopoutInteractiveNodeCount++;
+
+                // Check if this visible parent card has folded child legs -> render glowing [+] / [+N] port badge!
+                PortPlusBadgeInfo mainPort;
+                if (_portPlusBadges.TryGetValue(n.Id, out mainPort) && mainPort != null && mainPort.Pill != null && mainPort.Pill.Visibility == Visibility.Visible)
+                {
+                    TextBlock portPlusTxt = WidgetTheme.MakeSingleLineText(mainPort.Label.Text, 11.2, FontWeights.Bold, BrushGoldSelect, WidgetTheme.FontMono);
+                    portPlusTxt.HorizontalAlignment = HorizontalAlignment.Center;
+                    Border innerGold = new Border
+                    {
+                        Background = BrushGoldPortFill,
+                        BorderBrush = BrushGoldSelect,
+                        BorderThickness = new Thickness(1.6),
+                        CornerRadius = new CornerRadius(10),
+                        Padding = new Thickness(7, 1, 7, 1.5),
+                        MinWidth = 22,
+                        Child = portPlusTxt
+                    };
+                    Border outerGlow = new Border
+                    {
+                        Background = BrushGoldGlowRing,
+                        CornerRadius = new CornerRadius(12),
+                        Padding = new Thickness(2.2),
+                        Visibility = Visibility.Visible,
+                        Cursor = Cursors.Hand,
+                        ToolTip = mainPort.Pill.ToolTip,
+                        Child = innerGold
+                    };
+                    outerGlow.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                    {
+                        e.Handled = true;
+                        ExpandAllFoldedChildrenOfParent(capturedId);
+                    };
+                    outerGlow.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+                    outerGlow.MouseRightButtonDown += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; };
+                    outerGlow.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e)
+                    {
+                        e.Handled = true;
+                        OpenNodeCollapseExpandContextMenu(capturedNode, outerGlow, popWin);
+                    };
+                    Panel.SetZIndex(outerGlow, 85);
+                    targetCam.NodeLayer.Children.Add(outerGlow);
+                    popPortBadges[n.Id] = new PortPlusBadgeInfo
+                    {
+                        Pill = outerGlow,
+                        Label = portPlusTxt,
+                        HorizontalPort = mainPort.HorizontalPort
+                    };
+                }
             }
-            ForensicsLayoutStore.Save(list, _customLayoutPath);
+
+            positionPopBadges();
+            DrawEdgesOnCanvas(targetCam.EdgeLayer, _currentReport, targetRects, focusSet);
         }
 
         public void SetSearchTargetDisplay(int pid, string processDisplay, string processPath)
@@ -1650,7 +2808,13 @@ namespace WinSecurePC.Widget
             if (changedTarget)
             {
                 _collapsedNodeIds.Clear();
+                _collapsedIsolatedIds.Clear();
                 _customGraphNodeSizes.Clear();
+                _customGraphNodePositions.Clear();
+                _selectedNodeIds.Clear();
+                _primarySelectedNodeId = null;
+                _isolateSelectedSubgraph = false;
+                if (_camera != null) _camera.AutoFit = true;
             }
             _currentReport = rep;
 
@@ -1706,41 +2870,62 @@ namespace WinSecurePC.Widget
             _fValServiceDesc.Text = rep.ServiceDescription ?? "—";
             _fValServiceDesc.ToolTip = rep.ServiceDescription;
 
+            RebuildArtifactBreakdownBars(rep);
             BindCardGrid(_registryGrid, rep.RegistryEntries ?? new List<ForensicRegistryEntry>());
             BindCardGrid(_historyGrid, rep.ExecutionHistory ?? new List<ForensicHistoryEntry>());
             BindCardGrid(_browserUrlGrid, rep.BrowserUrlHistory ?? new List<ForensicBrowserUrlEntry>());
 
             RenderTopDownFlowGraph(rep);
+            if (_refreshPopoutGraphCallback != null)
+            {
+                _refreshPopoutGraphCallback();
+            }
         }
 
         // =========================================================================
-        // TOP-DOWN DRAGGABLE & COMPACT-FIT PROCESS, AD FRAME & ENDPOINT FLOW GRAPH
+        // FLOW GRAPH ENGINE: HIERARCHY, GLOWING "+" PORT RE-EXPAND & FORMATION DRAG
         // =========================================================================
         private void RenderPlaceholderGraph()
         {
-            _edgeLayer.Children.Clear();
-            _nodeLayer.Children.Clear();
+            if (_camera == null) return;
+            _camera.BackdropLayer.Children.Clear();
+            _camera.EdgeLayer.Children.Clear();
+            _camera.NodeLayer.Children.Clear();
             _liveNodeRects.Clear();
             _liveNodeBoxes.Clear();
+            _liveNodeNormalBorders.Clear();
+            _liveNodeNormalThickness.Clear();
             _liveNodeCallouts.Clear();
-            _nodeFoldedBadgeBorders.Clear();
-            _nodeFoldedBadgeTexts.Clear();
+            _portPlusBadges.Clear();
             _nodeParentMap.Clear();
             _nodeChildrenMap.Clear();
             _graphNodeLookup.Clear();
-            _graphSurface.Width = 980;
-            _graphSurface.Height = 160;
+
+            Border hintCard = new Border
+            {
+                Width = 620,
+                Height = 96,
+                Background = WidgetTheme.BrushCardAltBg,
+                BorderBrush = WidgetTheme.BrushBorderBright,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(16, 14, 16, 14)
+            };
             TextBlock hint = new TextBlock
             {
-                Text = "Select an Observed Process above (or click Investigate on Live Connections)\nto render the draggable Top-Down Source Process, Registry, Website, Ad Frame/ID & Endpoint Flow Chart.",
-                Foreground = WidgetTheme.BrushTextMuted,
+                Text = "Select an Observed Process above (or right-click any table row / Access Logging card -> Analyze Process)\nto render the interactive Traffic, Process Execution, Service, Registry, Browser & Endpoint Flow Graph.",
+                Foreground = WidgetTheme.BrushTextSecondary,
                 FontFamily = WidgetTheme.FontUi,
-                FontSize = 12.6,
-                TextAlignment = TextAlignment.Center
+                FontSize = 12.4,
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
             };
-            Canvas.SetLeft(hint, 120);
-            Canvas.SetTop(hint, 56);
-            _nodeLayer.Children.Add(hint);
+            hintCard.Child = hint;
+            Canvas.SetLeft(hintCard, 40);
+            Canvas.SetTop(hintCard, 40);
+            _camera.NodeLayer.Children.Add(hintCard);
+            _liveNodeRects["__placeholder__"] = new Rect(40, 40, 620, 96);
+            _camera.FitToBounds(false);
         }
 
         private void RebuildGraphHierarchyMaps(ProcessForensicReport rep)
@@ -1851,6 +3036,7 @@ namespace WinSecurePC.Widget
             if (_nodeParentMap.TryGetValue(nodeId, out parentId) && !string.IsNullOrEmpty(parentId))
             {
                 _collapsedNodeIds.Add(nodeId);
+                _selectedNodeIds.Remove(nodeId);
                 SyncCollapsedGraphVisibility();
 
                 ForensicGraphNode selfNode = _graphNodeLookup[nodeId];
@@ -1860,69 +3046,59 @@ namespace WinSecurePC.Widget
                 if (_setFooterNotice != null)
                 {
                     _setFooterNotice(string.Format(
-                        "Collapsed \"{0}\"{1} into \"{2}\" — Right-click \"{2}\" to expand.",
+                        "Collapsed \"{0}\"{1} into \"{2}\" — Click glowing [+] on \"{2}\" (or Right-click) to expand.",
                         selfNode != null ? selfNode.Title : nodeId,
                         subCount > 0 ? string.Format(" (+{0} sub-card{1})", subCount, subCount == 1 ? "" : "s") : "",
                         parentNode != null ? parentNode.Title : parentId));
                 }
+                return;
+            }
+
+            List<string> kids;
+            if (_nodeChildrenMap.TryGetValue(nodeId, out kids) && kids.Count > 0)
+            {
+                int collapsedNow = 0;
+                for (int i = 0; i < kids.Count; i++)
+                {
+                    if (!_collapsedNodeIds.Contains(kids[i]))
+                    {
+                        _collapsedNodeIds.Add(kids[i]);
+                        collapsedNow++;
+                    }
+                }
+                if (collapsedNow == 0)
+                {
+                    for (int i = 0; i < kids.Count; i++)
+                    {
+                        RemoveSubtreeFromCollapsedSet(kids[i]);
+                    }
+                    SyncCollapsedGraphVisibility();
+                    if (_setFooterNotice != null) _setFooterNotice("Expanded all child chains from root process card.");
+                    return;
+                }
+                SyncCollapsedGraphVisibility();
+                ForensicGraphNode rootNode = _graphNodeLookup[nodeId];
+                if (_setFooterNotice != null)
+                {
+                    _setFooterNotice(string.Format(
+                        "Collapsed downstream graph chains into \"{0}\" — Click glowing [+] to expand.",
+                        rootNode != null ? rootNode.Title : nodeId));
+                }
+                return;
+            }
+
+            // Isolated 0-in / 0-out node: collapse into compact 30px pill in place
+            if (_collapsedIsolatedIds.Contains(nodeId))
+            {
+                _collapsedIsolatedIds.Remove(nodeId);
             }
             else
             {
-                // Top-most root card with no previous card: fold all direct child chains into this root card so it stays visible to right-click!
-                List<string> kids;
-                if (_nodeChildrenMap.TryGetValue(nodeId, out kids) && kids.Count > 0)
-                {
-                    int collapsedNow = 0;
-                    for (int i = 0; i < kids.Count; i++)
-                    {
-                        if (!_collapsedNodeIds.Contains(kids[i]))
-                        {
-                            _collapsedNodeIds.Add(kids[i]);
-                            collapsedNow++;
-                        }
-                    }
-                    if (collapsedNow == 0)
-                    {
-                        // Already folded -> toggle expand all legs folded into root
-                        for (int i = 0; i < kids.Count; i++)
-                        {
-                            RemoveSubtreeFromCollapsedSet(kids[i]);
-                        }
-                        SyncCollapsedGraphVisibility();
-                        if (_setFooterNotice != null) _setFooterNotice("Expanded all child chains from root process card.");
-                        return;
-                    }
-                    SyncCollapsedGraphVisibility();
-                    ForensicGraphNode rootNode = _graphNodeLookup[nodeId];
-                    if (_setFooterNotice != null)
-                    {
-                        _setFooterNotice(string.Format(
-                            "Collapsed downstream graph chains into \"{0}\" — Right-click \"{0}\" to expand.",
-                            rootNode != null ? rootNode.Title : nodeId));
-                    }
-                }
+                _collapsedIsolatedIds.Add(nodeId);
             }
-        }
-
-        public void ResizeGraphNodeCard(string nodeId, double width, double height)
-        {
-            if (string.IsNullOrEmpty(nodeId)) return;
-            Border box;
-            Rect curR;
-            if (!_liveNodeBoxes.TryGetValue(nodeId, out box) || !_liveNodeRects.TryGetValue(nodeId, out curR))
-                return;
-
-            double nw = Math.Round(WidgetTheme.ClampSafe(width, 150.0, 960.0));
-            double nh = Math.Round(WidgetTheme.ClampSafe(height, 38.0, 560.0));
-            box.Width = nw;
-            box.Height = nh;
-            _liveNodeRects[nodeId] = new Rect(curR.Left, curR.Top, nw, nh);
-            _customGraphNodeSizes[nodeId] = new Size(nw, nh);
-
-            EnsureGraphSurfaceSpansFullViewport();
             if (_currentReport != null)
             {
-                RedrawGraphEdges(_currentReport);
+                RenderTopDownFlowGraph(_currentReport);
             }
         }
 
@@ -1950,6 +3126,61 @@ namespace WinSecurePC.Widget
             }
         }
 
+        private void ExpandAllFoldedChildrenOfParent(string parentId)
+        {
+            List<string> kids;
+            if (string.IsNullOrEmpty(parentId) || !_nodeChildrenMap.TryGetValue(parentId, out kids)) return;
+            int count = 0;
+            for (int i = 0; i < kids.Count; i++)
+            {
+                if (_collapsedNodeIds.Contains(kids[i]))
+                {
+                    RemoveSubtreeFromCollapsedSet(kids[i]);
+                    count++;
+                }
+            }
+            if (count > 0)
+            {
+                SyncCollapsedGraphVisibility();
+                ForensicGraphNode pNode;
+                _graphNodeLookup.TryGetValue(parentId, out pNode);
+                if (_setFooterNotice != null)
+                {
+                    _setFooterNotice(string.Format(
+                        "Expanded {0} tucked branch{1} from \"{2}\".",
+                        count,
+                        count == 1 ? "" : "es",
+                        pNode != null ? pNode.Title : parentId));
+                }
+            }
+        }
+
+        public void ResizeGraphNodeCard(string nodeId, double width, double height)
+        {
+            if (string.IsNullOrEmpty(nodeId)) return;
+            Border box;
+            Rect curR;
+            if (!_liveNodeBoxes.TryGetValue(nodeId, out box) || !_liveNodeRects.TryGetValue(nodeId, out curR))
+                return;
+
+            double nw = Math.Round(WidgetTheme.ClampSafe(width, 150.0, 960.0));
+            double nh = Math.Round(WidgetTheme.ClampSafe(height, 38.0, 560.0));
+            box.Width = nw;
+            box.Height = nh;
+            _liveNodeRects[nodeId] = new Rect(curR.Left, curR.Top, nw, nh);
+            _customGraphNodeSizes[nodeId] = new Size(nw, nh);
+
+            PositionAllPortPlusBadges();
+            if (_currentReport != null)
+            {
+                RedrawGraphEdges(_currentReport);
+            }
+            if (_camera != null && _camera.AutoFit)
+            {
+                _camera.FitToBounds(false);
+            }
+        }
+
         private void SyncCollapsedGraphVisibility()
         {
             int visibleNodes = 0;
@@ -1968,76 +3199,138 @@ namespace WinSecurePC.Widget
                 }
             }
 
-            // Update folded-leg indicator badge on each visible parent card that holds collapsed child legs
-            foreach (KeyValuePair<string, Border> kv in _nodeFoldedBadgeBorders)
+            // Update glowing gold "+" / "+N" connector port badges on visible parent cards
+            foreach (KeyValuePair<string, PortPlusBadgeInfo> kv in _portPlusBadges)
             {
                 string pid = kv.Key;
-                Border badgeBd = kv.Value;
-                TextBlock badgeTxt;
-                if (!_nodeFoldedBadgeTexts.TryGetValue(pid, out badgeTxt)) continue;
+                PortPlusBadgeInfo info = kv.Value;
+                if (IsNodeHiddenByCollapse(pid))
+                {
+                    info.Pill.Visibility = Visibility.Collapsed;
+                    continue;
+                }
 
                 int foldedLegs = 0;
                 int foldedTotalCards = 0;
+                bool allSpineTargets = true;
+                List<string> tuckedTitles = new List<string>();
                 List<string> kids;
                 if (_nodeChildrenMap.TryGetValue(pid, out kids))
                 {
                     for (int i = 0; i < kids.Count; i++)
                     {
-                        if (_collapsedNodeIds.Contains(kids[i]))
+                        string kidId = kids[i];
+                        if (_collapsedNodeIds.Contains(kidId))
                         {
                             foldedLegs++;
-                            foldedTotalCards += 1 + CountDescendantNodes(kids[i]);
+                            int subs = CountDescendantNodes(kidId);
+                            foldedTotalCards += 1 + subs;
+                            ForensicGraphNode kNode;
+                            if (_graphNodeLookup.TryGetValue(kidId, out kNode) && kNode != null)
+                            {
+                                if (kNode.Tier > 1) allSpineTargets = false;
+                                string tName = kNode.Title ?? kidId;
+                                if (subs > 0) tName = tName + " (+" + subs + ")";
+                                tuckedTitles.Add(tName);
+                            }
+                            else
+                            {
+                                allSpineTargets = false;
+                                tuckedTitles.Add(kidId);
+                            }
                         }
                     }
                 }
 
                 if (foldedTotalCards > 0)
                 {
-                    badgeTxt.Text = string.Format("+{0} folded", foldedTotalCards);
-                    badgeBd.ToolTip = string.Format(
-                        "{0} collapsed leg{1} ({2} card{3}) folded here — Right-click this card to expand",
-                        foldedLegs, foldedLegs == 1 ? "" : "s",
-                        foldedTotalCards, foldedTotalCards == 1 ? "" : "s");
-                    badgeBd.Visibility = Visibility.Visible;
+                    info.HorizontalPort = (_activeViewpoint == ViewTieredFlow) || allSpineTargets;
+                    info.Label.Text = foldedTotalCards == 1 ? "+" : ("+" + foldedTotalCards);
+                    info.Pill.ToolTip = string.Format(
+                        "Tucked ({0} card{1}): {2}\nLeft-click [+] to expand all · Right-click to choose branch",
+                        foldedTotalCards,
+                        foldedTotalCards == 1 ? "" : "s",
+                        string.Join(", ", tuckedTitles.ToArray()));
+                    info.Pill.Visibility = Visibility.Visible;
                 }
                 else
                 {
-                    badgeBd.Visibility = Visibility.Collapsed;
+                    info.Pill.Visibility = Visibility.Collapsed;
                 }
             }
 
-            EnsureGraphSurfaceSpansFullViewport();
-            if (_currentReport != null)
-            {
-                RedrawGraphEdges(_currentReport);
-            }
+            PositionAllPortPlusBadges();
+            UpdateSelectionVisuals();
 
             if (_graphSubtitleBadge != null && _currentReport != null && _currentReport.GraphNodes != null)
             {
                 if (hiddenNodes > 0)
                 {
                     _graphSubtitleBadge.Text = string.Format(
-                        "{0}/{1} nodes shown ({2} hidden) · Right-click parent card to expand · Drag edges to resize · Save Photo",
+                        "{0}/{1} nodes ({2} tucked) · Click glowing [+] port badge to expand",
                         visibleNodes, _currentReport.GraphNodes.Count, hiddenNodes);
                 }
                 else
                 {
                     _graphSubtitleBadge.Text = string.Format(
-                        "{0} nodes · [−] collapses leg (Right-click parent to expand) · Drag edges to resize · Save Photo",
+                        "{0} nodes · Click to select/inspect · Ctrl+Click / Shift+Drag multi-select · [−] tucks into [+]",
                         _currentReport.GraphNodes.Count);
+                }
+            }
+
+            if (_camera != null && _camera.AutoFit)
+            {
+                _camera.FitToBounds(false);
+            }
+            if (_refreshPopoutGraphCallback != null)
+            {
+                _refreshPopoutGraphCallback();
+            }
+        }
+
+        private void PositionAllPortPlusBadges()
+        {
+            foreach (KeyValuePair<string, PortPlusBadgeInfo> kv in _portPlusBadges)
+            {
+                PortPlusBadgeInfo info = kv.Value;
+                if (info == null || info.Pill == null || info.Pill.Visibility != Visibility.Visible) continue;
+                Rect r;
+                if (!_liveNodeRects.TryGetValue(kv.Key, out r)) continue;
+
+                double estW = info.Label.Text.Length <= 1 ? 24.0 : (18.0 + (info.Label.Text.Length * 7.2));
+                if (info.HorizontalPort)
+                {
+                    Canvas.SetLeft(info.Pill, Math.Round(r.Right - 6.0));
+                    Canvas.SetTop(info.Pill, Math.Round(r.Top + (r.Height * 0.5) - 11.0));
+                }
+                else
+                {
+                    Canvas.SetLeft(info.Pill, Math.Round(r.Left + (r.Width * 0.5) - (estW * 0.5)));
+                    Canvas.SetTop(info.Pill, Math.Round(r.Bottom - 7.0));
                 }
             }
         }
 
         private void RenderTopDownFlowGraph(ProcessForensicReport rep)
         {
-            _edgeLayer.Children.Clear();
-            _nodeLayer.Children.Clear();
+            _camera.BackdropLayer.Children.Clear();
+            _camera.EdgeLayer.Children.Clear();
+            _camera.NodeLayer.Children.Clear();
             _liveNodeRects.Clear();
             _liveNodeBoxes.Clear();
+            _liveNodeNormalBorders.Clear();
+            _liveNodeNormalThickness.Clear();
             _liveNodeCallouts.Clear();
-            _nodeFoldedBadgeBorders.Clear();
-            _nodeFoldedBadgeTexts.Clear();
+            _portPlusBadges.Clear();
+
+            string viewShort = _activeViewpoint == ViewWaterfall ? "WATERFALL"
+                : (_activeViewpoint == ViewHostCoreOrbit ? "ORBIT" : "TIERED");
+            if (_mapHeaderTitle != null)
+            {
+                _mapHeaderTitle.Text = (rep != null && !string.IsNullOrEmpty(rep.ProcessName))
+                    ? string.Format("FLOW · {0} ({1})", viewShort, rep.ProcessName)
+                    : ("FLOW · " + viewShort);
+            }
 
             if (rep == null || rep.GraphNodes == null || rep.GraphNodes.Count == 0)
             {
@@ -2047,13 +3340,16 @@ namespace WinSecurePC.Widget
 
             RebuildGraphHierarchyMaps(rep);
 
-            // Build draggable, resizable, collapsible visual boxes
             for (int i = 0; i < rep.GraphNodes.Count; i++)
             {
                 ForensicGraphNode n = rep.GraphNodes[i];
                 if (n == null || string.IsNullOrEmpty(n.Id)) continue;
                 Size sz;
-                if (!_customGraphNodeSizes.TryGetValue(n.Id, out sz))
+                if (_collapsedIsolatedIds.Contains(n.Id))
+                {
+                    sz = new Size(210.0, 30.0);
+                }
+                else if (!_customGraphNodeSizes.TryGetValue(n.Id, out sz))
                 {
                     sz = MeasureNodeBox(n);
                 }
@@ -2062,28 +3358,343 @@ namespace WinSecurePC.Widget
                 DrawRichGraphNode(n, initRect);
             }
 
-            Size vp = GetGraphCardCleanViewport();
-            ApplyGraphNodeLayout(rep, true, Math.Max(980.0, vp.Width * 1.18), vp.Width);
+            ApplyGraphNodeLayout(rep);
             SyncCollapsedGraphVisibility();
 
+            _camera.FitToBounds(false);
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
             {
-                CompactAndFitGraphToViewport();
+                if (_camera != null && _camera.AutoFit)
+                {
+                    _camera.FitToBounds(false);
+                }
             }));
         }
 
-        private void ApplyGraphNodeLayout(
-            ProcessForensicReport rep,
-            bool compactSpacing,
-            double maxPreferredRowWidth,
-            double viewportWidth)
+        private readonly List<Tuple<double, double, double, string>> _lastStageBanners = new List<Tuple<double, double, double, string>>();
+
+        private void ApplyGraphNodeLayout(ProcessForensicReport rep)
         {
+            _lastStageBanners.Clear();
             if (rep == null || rep.GraphNodes == null || rep.GraphNodes.Count == 0) return;
 
-            double colGap = compactSpacing ? 14.0 : 34.0;
-            double topRowGap = compactSpacing ? 104.0 : 116.0;
-            double vGap = compactSpacing ? 32.0 : 44.0;
-            double sideMargin = 12.0;
+            if (_activeViewpoint == ViewTieredFlow)
+            {
+                ApplyTieredFlowForensicLayout(rep);
+            }
+            else if (_activeViewpoint == ViewHostCoreOrbit)
+            {
+                ApplyHostCoreOrbitForensicLayout(rep);
+            }
+            else
+            {
+                ApplyWaterfallForensicLayout(rep);
+            }
+
+            RenderActiveViewpointBackdropsOn(_camera.BackdropLayer, rep);
+
+            // Overlay any user-dragged custom card coordinates saved specifically for this viewpoint
+            string prefix = _activeViewpoint + "|";
+            foreach (KeyValuePair<string, Point> kv in _customGraphNodePositions)
+            {
+                if (!kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                string nodeId = kv.Key.Substring(prefix.Length);
+                Rect curR;
+                if (!IsNodeHiddenByCollapse(nodeId) && _liveNodeRects.TryGetValue(nodeId, out curR))
+                {
+                    SetGraphNodePosition(nodeId, new Rect(kv.Value.X, kv.Value.Y, curR.Width, curR.Height));
+                }
+            }
+        }
+
+        private void RenderActiveViewpointBackdropsOn(Canvas layer, ProcessForensicReport rep)
+        {
+            if (layer == null) return;
+            layer.Children.Clear();
+            if (_activeViewpoint == ViewHostCoreOrbit)
+            {
+                Point center = new Point(760.0, 520.0);
+                DrawOrbitGuideRingOn(layer, center, 255.0, "HOST & LINEAGE RING");
+                DrawOrbitGuideRingOn(layer, center, 435.0, "WEB & FRAME TRIGGERS RING");
+                DrawOrbitGuideRingOn(layer, center, 615.0, "NETWORK PERIMETER RING");
+            }
+            else
+            {
+                for (int i = 0; i < _lastStageBanners.Count; i++)
+                {
+                    Tuple<double, double, double, string> b = _lastStageBanners[i];
+                    DrawBackdropBannerOn(layer, b.Item1, b.Item2, b.Item3, b.Item4);
+                }
+            }
+        }
+
+        private static void DrawBackdropBannerOn(Canvas layer, double x, double y, double width, string label)
+        {
+            Border b = new Border
+            {
+                Width = width,
+                Background = FrozenAlphaBrush(150, 11, 17, 27),
+                BorderBrush = WidgetTheme.BrushBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(8, 3, 8, 3)
+            };
+            TextBlock tb = WidgetTheme.MakeSingleLineText(label, 9.6, FontWeights.Bold, WidgetTheme.BrushTextSecondary, WidgetTheme.FontMono);
+            tb.HorizontalAlignment = HorizontalAlignment.Center;
+            b.Child = tb;
+            Canvas.SetLeft(b, x);
+            Canvas.SetTop(b, y);
+            layer.Children.Add(b);
+        }
+
+        private static void DrawOrbitGuideRingOn(Canvas layer, Point center, double radius, string ringTitle)
+        {
+            double rx = radius;
+            double ry = radius * 0.78;
+            Ellipse ring = new Ellipse
+            {
+                Width = rx * 2.0,
+                Height = ry * 2.0,
+                Stroke = FrozenAlphaBrush(90, 225, 29, 72),
+                StrokeThickness = 1.2,
+                StrokeDashArray = new DoubleCollection(new double[] { 5.0, 4.0 })
+            };
+            Canvas.SetLeft(ring, center.X - rx);
+            Canvas.SetTop(ring, center.Y - ry);
+            layer.Children.Add(ring);
+
+            TextBlock lbl = WidgetTheme.MakeSingleLineText(ringTitle, 9.0, FontWeights.Bold, WidgetTheme.BrushTextMuted, WidgetTheme.FontMono);
+            Canvas.SetLeft(lbl, center.X - 64.0);
+            Canvas.SetTop(lbl, center.Y - ry - 14.0);
+            layer.Children.Add(lbl);
+        }
+
+        private void ApplyTieredFlowForensicLayout(ProcessForensicReport rep)
+        {
+            List<ForensicGraphNode>[] rawBuckets = new List<ForensicGraphNode>[5];
+            for (int b = 0; b < 5; b++) rawBuckets[b] = new List<ForensicGraphNode>();
+
+            for (int i = 0; i < rep.GraphNodes.Count; i++)
+            {
+                ForensicGraphNode n = rep.GraphNodes[i];
+                if (n == null || string.IsNullOrEmpty(n.Id) || IsNodeHiddenByCollapse(n.Id)) continue;
+                int slot = n.Tier < 0 ? 0 : (n.Tier > 4 ? 4 : n.Tier);
+                if (n.Kind == "NetBlocked" || n.Kind == "NetAllowed") slot = 4;
+                else if (n.Kind == "AdFrame") slot = 3;
+                else if (n.Kind == "Target") slot = 1;
+                else if (n.Kind == "Ancestor") slot = 0;
+                rawBuckets[slot].Add(n);
+            }
+
+            string[] baseLabels = new string[]
+            {
+                "PARENT LINEAGE (PPID)",
+                "INVESTIGATED PROCESS",
+                "HOST, WEB & CHILD ARTIFACTS",
+                "AD / IFRAME TRIGGERS",
+                "NETWORK DESTINATIONS"
+            };
+
+            List<List<ForensicGraphNode>> activeCols = new List<List<ForensicGraphNode>>();
+            List<string> activeHeaders = new List<string>();
+            for (int b = 0; b < 5; b++)
+            {
+                if (rawBuckets[b].Count == 0) continue;
+                activeCols.Add(rawBuckets[b]);
+                activeHeaders.Add(string.Format("TIER {0} · {1}", activeCols.Count, baseLabels[b]));
+            }
+
+            if (activeCols.Count == 0) return;
+
+            double hGutter = 92.0;
+            double vGap = 26.0;
+            double[] colWidths = new double[activeCols.Count];
+            double[] colHeights = new double[activeCols.Count];
+            double maxColH = 180.0;
+
+            for (int c = 0; c < activeCols.Count; c++)
+            {
+                double maxW = 240.0;
+                double sumH = 0.0;
+                List<ForensicGraphNode> col = activeCols[c];
+                for (int i = 0; i < col.Count; i++)
+                {
+                    Rect r = _liveNodeRects[col[i].Id];
+                    if (r.Width > maxW) maxW = r.Width;
+                    sumH += r.Height + (i > 0 ? vGap : 0.0);
+                }
+                colWidths[c] = maxW;
+                colHeights[c] = sumH;
+                if (sumH > maxColH) maxColH = sumH;
+            }
+
+            double curX = 24.0;
+            double startBaseY = 54.0;
+            for (int c = 0; c < activeCols.Count; c++)
+            {
+                double colW = colWidths[c];
+                _lastStageBanners.Add(Tuple.Create(curX, 8.0, colW, activeHeaders[c]));
+
+                double curY = startBaseY + Math.Max(0.0, (maxColH - colHeights[c]) * 0.5);
+                List<ForensicGraphNode> col = activeCols[c];
+                for (int i = 0; i < col.Count; i++)
+                {
+                    ForensicGraphNode n = col[i];
+                    Rect r = _liveNodeRects[n.Id];
+                    double nx = Math.Round(curX + ((colW - r.Width) * 0.5));
+                    SetGraphNodePosition(n.Id, new Rect(nx, Math.Round(curY), r.Width, r.Height));
+                    curY += r.Height + vGap;
+                }
+                curX += colW + hGutter;
+            }
+        }
+
+        private void ApplyHostCoreOrbitForensicLayout(ProcessForensicReport rep)
+        {
+            Point center = new Point(760.0, 520.0);
+            double rInner = 255.0;
+            double rMiddle = 435.0;
+            double rOuter = 615.0;
+
+            List<ForensicGraphNode> coreNodes = new List<ForensicGraphNode>();
+            List<ForensicGraphNode> innerRing = new List<ForensicGraphNode>();
+            List<ForensicGraphNode> midRing = new List<ForensicGraphNode>();
+            List<ForensicGraphNode> outerRing = new List<ForensicGraphNode>();
+
+            for (int i = 0; i < rep.GraphNodes.Count; i++)
+            {
+                ForensicGraphNode n = rep.GraphNodes[i];
+                if (n == null || string.IsNullOrEmpty(n.Id) || IsNodeHiddenByCollapse(n.Id)) continue;
+                if (n.Kind == "Target" || n.Tier == 1) coreNodes.Add(n);
+                else if (n.Kind == "NetBlocked" || n.Kind == "NetAllowed" || n.Tier >= 4) outerRing.Add(n);
+                else if (n.Kind == "Website" || n.Kind == "AdFrame" || n.Tier == 3) midRing.Add(n);
+                else innerRing.Add(n);
+            }
+
+            if (coreNodes.Count == 1)
+            {
+                Rect r = _liveNodeRects[coreNodes[0].Id];
+                SetGraphNodePosition(coreNodes[0].Id, new Rect(Math.Round(center.X - (r.Width * 0.5)), Math.Round(center.Y - (r.Height * 0.5)), r.Width, r.Height));
+            }
+            else if (coreNodes.Count > 1)
+            {
+                PlaceForensicNodesOnRing(coreNodes, center, 110.0, -Math.PI * 0.5, null);
+            }
+
+            PlaceForensicNodesOnRing(innerRing, center, rInner, -Math.PI * 0.5, null);
+
+            Dictionary<string, double> midAngles = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            PlaceForensicNodesOnRing(midRing, center, rMiddle, 0.18, midAngles);
+
+            // Sort outer network destinations radially by their triggering Website / AdFrame angle
+            Dictionary<string, double> desiredOuterAngle = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < outerRing.Count; i++)
+            {
+                ForensicGraphNode oNode = outerRing[i];
+                double ang = -Math.PI * 0.5;
+                if (rep.GraphEdges != null)
+                {
+                    for (int e = 0; e < rep.GraphEdges.Count; e++)
+                    {
+                        ForensicGraphEdge edge = rep.GraphEdges[e];
+                        if (edge != null && string.Equals(edge.ToId, oNode.Id, StringComparison.OrdinalIgnoreCase))
+                        {
+                            double ma;
+                            if (midAngles.TryGetValue(edge.FromId, out ma))
+                            {
+                                ang = ma;
+                                break;
+                            }
+                        }
+                    }
+                }
+                desiredOuterAngle[oNode.Id] = ang;
+            }
+
+            outerRing.Sort(delegate(ForensicGraphNode a, ForensicGraphNode b)
+            {
+                int cmp = desiredOuterAngle[a.Id].CompareTo(desiredOuterAngle[b.Id]);
+                return cmp != 0 ? cmp : string.Compare(a.Id, b.Id, StringComparison.Ordinal);
+            });
+
+            PlaceForensicNodesOnRing(outerRing, center, rOuter, 0.18, null);
+
+            // 16-Iteration Bounding-Box Overlap Relaxation Pass
+            List<string> allIds = new List<string>();
+            for (int i = 0; i < coreNodes.Count; i++) allIds.Add(coreNodes[i].Id);
+            for (int i = 0; i < innerRing.Count; i++) allIds.Add(innerRing[i].Id);
+            for (int i = 0; i < midRing.Count; i++) allIds.Add(midRing[i].Id);
+            for (int i = 0; i < outerRing.Count; i++) allIds.Add(outerRing[i].Id);
+
+            const double pad = 14.0;
+            for (int iter = 0; iter < 16; iter++)
+            {
+                bool movedAny = false;
+                for (int i = 0; i < allIds.Count; i++)
+                {
+                    for (int j = i + 1; j < allIds.Count; j++)
+                    {
+                        string idA = allIds[i];
+                        string idB = allIds[j];
+                        Rect a = _liveNodeRects[idA];
+                        Rect b = _liveNodeRects[idB];
+
+                        double ax = a.Left + (a.Width * 0.5);
+                        double ay = a.Top + (a.Height * 0.5);
+                        double bx = b.Left + (b.Width * 0.5);
+                        double by = b.Top + (b.Height * 0.5);
+
+                        double overlapX = ((a.Width + b.Width) * 0.5) + pad - Math.Abs(ax - bx);
+                        double overlapY = ((a.Height + b.Height) * 0.5) + (pad + 10.0) - Math.Abs(ay - by);
+
+                        if (overlapX > 0.0 && overlapY > 0.0)
+                        {
+                            movedAny = true;
+                            if (overlapX < overlapY)
+                            {
+                                double push = (overlapX * 0.52) * (ax <= bx ? -1.0 : 1.0);
+                                SetGraphNodePosition(idA, new Rect(Math.Round(a.Left + push), a.Top, a.Width, a.Height));
+                                SetGraphNodePosition(idB, new Rect(Math.Round(b.Left - push), b.Top, b.Width, b.Height));
+                            }
+                            else
+                            {
+                                double push = (overlapY * 0.52) * (ay <= by ? -1.0 : 1.0);
+                                SetGraphNodePosition(idA, new Rect(a.Left, Math.Round(a.Top + push), a.Width, a.Height));
+                                SetGraphNodePosition(idB, new Rect(b.Left, Math.Round(b.Top - push), b.Width, b.Height));
+                            }
+                        }
+                    }
+                }
+                if (!movedAny) break;
+            }
+        }
+
+        private void PlaceForensicNodesOnRing(
+            List<ForensicGraphNode> nodes,
+            Point center,
+            double radius,
+            double startAngleRad,
+            Dictionary<string, double> outAngles)
+        {
+            if (nodes == null || nodes.Count == 0) return;
+            int count = nodes.Count;
+            for (int i = 0; i < count; i++)
+            {
+                double ang = startAngleRad + ((2.0 * Math.PI * i) / count);
+                if (outAngles != null) outAngles[nodes[i].Id] = ang;
+                Rect r = _liveNodeRects[nodes[i].Id];
+                double cx = center.X + (Math.Cos(ang) * radius);
+                double cy = center.Y + (Math.Sin(ang) * radius * 0.78);
+                SetGraphNodePosition(nodes[i].Id, new Rect(Math.Round(cx - (r.Width * 0.5)), Math.Round(cy - (r.Height * 0.5)), r.Width, r.Height));
+            }
+        }
+
+        private void ApplyWaterfallForensicLayout(ProcessForensicReport rep)
+        {
+            double colGap = 18.0;
+            double topRowGap = 96.0;
+            double vGap = 36.0;
+            double sideMargin = 20.0;
 
             Dictionary<string, ForensicGraphNode> nodeById = new Dictionary<string, ForensicGraphNode>(StringComparer.OrdinalIgnoreCase);
             List<ForensicGraphNode> topSpine = new List<ForensicGraphNode>();
@@ -2099,9 +3710,6 @@ namespace WinSecurePC.Widget
                 else lowerNodes.Add(n);
             }
 
-            // Build strict non-crossing parent -> children tree for Tier >= 2 so every causal branch
-            // (e.g. Website -> Ad Frame -> BLOCKED endpoint vs separate active web session -> Endpoint)
-            // stays strictly in its OWN vertical lane on the same side as its originating service/website!
             Dictionary<string, string> primaryParent = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, List<ForensicGraphNode>> treeChildren = new Dictionary<string, List<ForensicGraphNode>>(StringComparer.OrdinalIgnoreCase);
 
@@ -2130,7 +3738,6 @@ namespace WinSecurePC.Widget
                 }
             }
 
-            // Direct branch roots below the top spine
             List<ForensicGraphNode> branchRoots = new List<ForensicGraphNode>();
             for (int i = 0; i < lowerNodes.Count; i++)
             {
@@ -2150,8 +3757,6 @@ namespace WinSecurePC.Widget
                 }
             }
 
-            // Order branch columns cleanly left-to-right:
-            // 0 = Registry, 1 = Blocked/Ad Website chains, 2 = Active Website chains, 3 = Direct Endpoints, 4 = Child Binaries
             branchRoots.Sort(delegate(ForensicGraphNode a, ForensicGraphNode b)
             {
                 int oa = GetBranchSortBucket(a, treeChildren);
@@ -2177,10 +3782,10 @@ namespace WinSecurePC.Widget
                 if (r.Height > topSpineMaxH) topSpineMaxH = r.Height;
             }
 
-            double layoutWidth = Math.Max(420.0, Math.Max(topSpineW, totalBranchesW) + (sideMargin * 2.0));
+            double layoutWidth = Math.Max(560.0, Math.Max(topSpineW, totalBranchesW) + (sideMargin * 2.0));
+            _lastStageBanners.Add(Tuple.Create(Math.Round((layoutWidth - 540.0) * 0.5), 6.0, 540.0, "▼ WATERFALL · PARENT LINEAGE -> PROCESS -> ARTIFACTS & ENDPOINTS"));
 
-            // 1. Place Top Spine (Parent -> Investigated Process) centered at the top
-            double curY = 17.0;
+            double curY = 44.0;
             if (topSpine.Count > 0)
             {
                 double sx = Math.Round((layoutWidth - topSpineW) * 0.5);
@@ -2195,8 +3800,6 @@ namespace WinSecurePC.Widget
                 curY += topSpineMaxH + vGap;
             }
 
-            // 2. Place each causal branch strictly inside its own disjoint vertical column (zero crossing lines!)
-            double maxBottom = curY;
             if (branchRoots.Count > 0)
             {
                 double colX = Math.Round((layoutWidth - totalBranchesW) * 0.5);
@@ -2204,15 +3807,10 @@ namespace WinSecurePC.Widget
                 {
                     ForensicGraphNode root = branchRoots[i];
                     double subW = subtreeWidths[root.Id];
-                    double branchBot = PlaceSubtreeColumnRecursive(root, colX, curY, vGap, colGap, treeChildren, subtreeWidths);
-                    if (branchBot > maxBottom) maxBottom = branchBot;
+                    PlaceSubtreeColumnRecursive(root, colX, curY, vGap, colGap, treeChildren, subtreeWidths);
                     colX += subW + colGap;
                 }
             }
-
-            _graphContentWidth = Math.Ceiling(layoutWidth);
-            _graphContentHeight = Math.Ceiling(Math.Max(140.0, maxBottom + 10.0));
-            SyncCollapsedGraphVisibility();
         }
 
         private static int GetBranchSortBucket(
@@ -2322,22 +3920,22 @@ namespace WinSecurePC.Widget
             }
         }
 
-        private void UpdateGraphSurfaceBoundsFromLiveNodes()
-        {
-            double maxRight = 320.0;
-            double maxBottom = 120.0;
-            foreach (KeyValuePair<string, Rect> kv in _liveNodeRects)
-            {
-                if (kv.Value.Right + 12.0 > maxRight) maxRight = kv.Value.Right + 12.0;
-                if (kv.Value.Bottom + 10.0 > maxBottom) maxBottom = kv.Value.Bottom + 10.0;
-            }
-            _graphSurface.Width = Math.Ceiling(maxRight);
-            _graphSurface.Height = Math.Ceiling(maxBottom);
-        }
-
         private void RedrawGraphEdges(ProcessForensicReport rep)
         {
-            _edgeLayer.Children.Clear();
+            if (_camera == null) return;
+            HashSet<string> focusSet = (_isolateSelectedSubgraph && _selectedNodeIds.Count > 0)
+                ? BuildIsolatedConnectedNodeSet()
+                : null;
+            DrawEdgesOnCanvas(_camera.EdgeLayer, rep, _liveNodeRects, focusSet);
+        }
+
+        private void DrawEdgesOnCanvas(
+            Canvas edgeLayer,
+            ProcessForensicReport rep,
+            Dictionary<string, Rect> nodeRects,
+            HashSet<string> isolateFocusSet)
+        {
+            edgeLayer.Children.Clear();
             if (rep == null || rep.GraphEdges == null) return;
 
             SolidColorBrush spineBrush = FrozenBrush(244, 63, 94);
@@ -2354,8 +3952,12 @@ namespace WinSecurePC.Widget
                 if (edge == null || IsNodeHiddenByCollapse(edge.FromId) || IsNodeHiddenByCollapse(edge.ToId))
                     continue;
                 Rect fromR, toR;
-                if (!_liveNodeRects.TryGetValue(edge.FromId, out fromR) || !_liveNodeRects.TryGetValue(edge.ToId, out toR))
+                if (!nodeRects.TryGetValue(edge.FromId, out fromR) || !nodeRects.TryGetValue(edge.ToId, out toR))
                     continue;
+
+                double edgeOpacity = (isolateFocusSet == null || (isolateFocusSet.Contains(edge.FromId) && isolateFocusSet.Contains(edge.ToId)))
+                    ? 1.0
+                    : 0.18;
 
                 Brush stroke = netBrush;
                 if (edge.IsBlocked) stroke = blkBrush;
@@ -2368,7 +3970,49 @@ namespace WinSecurePC.Widget
                 Point fromCenter = new Point(fromR.Left + (fromR.Width * 0.5), fromR.Top + (fromR.Height * 0.5));
                 Point toCenter = new Point(toR.Left + (toR.Width * 0.5), toR.Top + (toR.Height * 0.5));
 
-                // Horizontal connector when side-by-side (e.g. Parent -> Source Process or user dragged side-by-side!)
+                bool useHorizontalBezier =
+                    (_activeViewpoint == ViewTieredFlow && Math.Abs(toCenter.X - fromCenter.X) > (fromR.Width * 0.45)) ||
+                    (_activeViewpoint == ViewHostCoreOrbit && Math.Abs(toCenter.X - fromCenter.X) > Math.Abs(toCenter.Y - fromCenter.Y) * 1.15);
+
+                if (useHorizontalBezier)
+                {
+                    bool goRight = toCenter.X >= fromCenter.X;
+                    Point hStart = new Point(goRight ? fromR.Right : fromR.Left, fromCenter.Y);
+                    Point hEnd = new Point(goRight ? toR.Left : toR.Right, toCenter.Y);
+                    double ctrlH = Math.Max(34.0, Math.Abs(hEnd.X - hStart.X) * 0.44);
+                    Point hc1 = new Point(hStart.X + (goRight ? ctrlH : -ctrlH), hStart.Y);
+                    Point hc2 = new Point(hEnd.X + (goRight ? -ctrlH : ctrlH), hEnd.Y);
+
+                    PathFigure hFig = new PathFigure { StartPoint = hStart, IsClosed = false };
+                    hFig.Segments.Add(new BezierSegment(hc1, hc2, hEnd, true));
+                    PathGeometry hGeom = new PathGeometry();
+                    hGeom.Figures.Add(hFig);
+
+                    System.Windows.Shapes.Path hCurve = new System.Windows.Shapes.Path
+                    {
+                        Data = hGeom,
+                        Stroke = stroke,
+                        StrokeThickness = edge.IsSpine || edge.IsBlocked ? 2.2 : 1.85,
+                        Opacity = edgeOpacity
+                    };
+                    if (edge.IsDashed)
+                    {
+                        hCurve.StrokeDashArray = new DoubleCollection(new double[] { 4.5, 3.0 });
+                    }
+                    edgeLayer.Children.Add(hCurve);
+
+                    Vector hTip = hEnd - hc2;
+                    if (hTip.Length < 0.5) hTip = hEnd - hStart;
+                    DrawArrowheadOn(edgeLayer, hEnd, hTip, stroke, edgeOpacity);
+
+                    if (!string.IsNullOrEmpty(edge.Label))
+                    {
+                        Point hMid = EvalCubicBezier(hStart, hc1, hc2, hEnd, 0.50);
+                        DrawEdgePillLabelOn(edgeLayer, hMid, edge.Label, stroke, edgeOpacity);
+                    }
+                    continue;
+                }
+
                 if (Math.Abs(fromCenter.Y - toCenter.Y) < 42 && Math.Abs(toCenter.X - fromCenter.X) > (fromR.Width * 0.5))
                 {
                     bool goRight = toCenter.X >= fromCenter.X;
@@ -2381,13 +4025,14 @@ namespace WinSecurePC.Widget
                         X2 = hEnd.X + (goRight ? -4 : 4),
                         Y2 = hEnd.Y,
                         Stroke = stroke,
-                        StrokeThickness = 2.2
+                        StrokeThickness = 2.2,
+                        Opacity = edgeOpacity
                     };
-                    _edgeLayer.Children.Add(hLine);
-                    DrawArrowhead(hEnd, new Vector(goRight ? 1 : -1, 0), stroke);
+                    edgeLayer.Children.Add(hLine);
+                    DrawArrowheadOn(edgeLayer, hEnd, new Vector(goRight ? 1 : -1, 0), stroke, edgeOpacity);
                     if (!string.IsNullOrEmpty(edge.Label))
                     {
-                        DrawEdgePillLabel(new Point((hStart.X + hEnd.X) * 0.5, ((hStart.Y + hEnd.Y) * 0.5) - 13), edge.Label, stroke);
+                        DrawEdgePillLabelOn(edgeLayer, new Point((hStart.X + hEnd.X) * 0.5, ((hStart.Y + hEnd.Y) * 0.5) - 13), edge.Label, stroke, edgeOpacity);
                     }
                     continue;
                 }
@@ -2417,22 +4062,23 @@ namespace WinSecurePC.Widget
                 {
                     Data = geom,
                     Stroke = stroke,
-                    StrokeThickness = edge.IsSpine || edge.IsBlocked ? 2.2 : 1.85
+                    StrokeThickness = edge.IsSpine || edge.IsBlocked ? 2.2 : 1.85,
+                    Opacity = edgeOpacity
                 };
                 if (edge.IsDashed)
                 {
                     curve.StrokeDashArray = new DoubleCollection(new double[] { 4.5, 3.0 });
                 }
-                _edgeLayer.Children.Add(curve);
+                edgeLayer.Children.Add(curve);
 
                 Vector tipDir = endPt - c2;
                 if (tipDir.Length < 0.5) tipDir = new Vector(0, downward ? 1 : -1);
-                DrawArrowhead(endPt, tipDir, stroke);
+                DrawArrowheadOn(edgeLayer, endPt, tipDir, stroke, edgeOpacity);
 
                 if (!string.IsNullOrEmpty(edge.Label))
                 {
                     Point mid = EvalCubicBezier(startPt, c1, c2, endPt, 0.50);
-                    DrawEdgePillLabel(mid, edge.Label, stroke);
+                    DrawEdgePillLabelOn(edgeLayer, mid, edge.Label, stroke, edgeOpacity);
                 }
             }
         }
@@ -2445,104 +4091,135 @@ namespace WinSecurePC.Widget
             if (!string.IsNullOrEmpty(n.DetailLine2) && n.DetailLine2.Length > maxChars) maxChars = n.DetailLine2.Length;
 
             bool isHero = (n.Kind == "Target");
-            double w = (maxChars * 7.3) + 34.0;
-            w = WidgetTheme.ClampSafe(w, isHero ? 285 : 225, isHero ? 515 : 425);
+            double w = (maxChars * 6.8) + 30.0;
+            w = WidgetTheme.ClampSafe(w, isHero ? 260 : 215, isHero ? 440 : 375);
 
             int lines = 1;
+            if (!string.IsNullOrEmpty(n.Callout)) lines++;
             if (!string.IsNullOrEmpty(n.Subtitle)) lines++;
             if (!string.IsNullOrEmpty(n.DetailLine1)) lines++;
             if (!string.IsNullOrEmpty(n.DetailLine2)) lines++;
 
-            double h = 12.0 + (lines * 15.0);
-            return new Size(Math.Round(w), Math.Round(Math.Max(44, h)));
+            double h = 14.0 + (lines * 14.2);
+            return new Size(Math.Round(w), Math.Round(Math.Max(52, h)));
         }
 
-        private void DrawRichGraphNode(ForensicGraphNode node, Rect rect)
+        private static void ResolveForensicNodePalette(
+            ForensicGraphNode node,
+            out Brush bg,
+            out Brush border,
+            out Brush titleFg,
+            out Brush subFg,
+            out Brush calloutFg,
+            out CornerRadius radius)
         {
-            Brush bg;
-            Brush border;
-            Brush titleFg = Brushes.White;
-            Brush subFg;
-            Brush detailFg = FrozenBrush(226, 232, 240);
-            Brush calloutFg = WidgetTheme.BrushCyan;
-            CornerRadius radius = new CornerRadius(8);
+            // Sleek SecurePC v2.4.3 dark-slate obsidian glass cards with crisp 1.4px vector accents
+            titleFg = FrozenBrush(244, 248, 252);
+            radius = new CornerRadius(7);
 
             if (node.Kind == "Target")
             {
-                bg = FrozenBrush(159, 18, 57);       // Rich Crimson Hero Card
-                border = FrozenBrush(251, 113, 133);
-                subFg = FrozenBrush(254, 205, 211);
-                calloutFg = WidgetTheme.BrushCrimson;
+                bg = FrozenBrush(36, 14, 24);
+                border = FrozenBrush(244, 63, 94);
+                subFg = FrozenBrush(226, 182, 194);
+                calloutFg = FrozenBrush(251, 113, 133);
             }
             else if (node.Kind == "Ancestor")
             {
-                bg = FrozenBrush(146, 64, 14);       // Rich Amber Source/Parent Card
-                border = FrozenBrush(251, 191, 36);
-                subFg = FrozenBrush(254, 243, 199);
-                calloutFg = WidgetTheme.BrushAmber;
+                bg = FrozenBrush(28, 21, 14);
+                border = FrozenBrush(245, 158, 11);
+                subFg = FrozenBrush(214, 192, 156);
+                calloutFg = FrozenBrush(251, 191, 36);
             }
             else if (node.Kind == "Website")
             {
-                bg = FrozenBrush(6, 78, 59);         // Deep Emerald Website Visited Card
+                bg = FrozenBrush(12, 29, 25);
                 border = WidgetTheme.BrushEmerald;
-                subFg = FrozenBrush(167, 243, 208);
+                subFg = FrozenBrush(164, 214, 192);
                 calloutFg = WidgetTheme.BrushEmerald;
             }
             else if (node.Kind == "AdFrame")
             {
-                bg = FrozenBrush(113, 63, 18);       // Rich Gold/Bronze Ad & Iframe Container Card
+                bg = FrozenBrush(29, 24, 13);
                 border = FrozenBrush(250, 204, 21);
-                subFg = FrozenBrush(254, 240, 138);
+                subFg = FrozenBrush(224, 208, 148);
                 calloutFg = FrozenBrush(250, 204, 21);
             }
             else if (node.Kind == "Registry")
             {
-                bg = FrozenBrush(46, 16, 101);       // Deep Violet Registry Card
+                bg = FrozenBrush(21, 17, 38);
                 border = FrozenBrush(167, 139, 250);
-                subFg = FrozenBrush(221, 214, 254);
-                calloutFg = FrozenBrush(196, 181, 253);
+                subFg = FrozenBrush(196, 186, 232);
+                calloutFg = FrozenBrush(167, 139, 250);
             }
             else if (node.Kind == "Child")
             {
-                bg = FrozenBrush(154, 52, 18);       // Deep Orange Executed Binary Card
-                border = FrozenBrush(251, 146, 60);
-                subFg = FrozenBrush(255, 237, 213);
+                bg = FrozenBrush(30, 19, 14);
+                border = FrozenBrush(249, 115, 22);
+                subFg = FrozenBrush(226, 188, 162);
                 calloutFg = WidgetTheme.BrushGentleOrange;
             }
             else if (node.Kind == "NetBlocked")
             {
-                bg = FrozenBrush(76, 5, 25);
+                bg = FrozenBrush(34, 12, 22);
                 border = WidgetTheme.BrushCrimson;
-                titleFg = FrozenBrush(254, 205, 211);
-                subFg = WidgetTheme.BrushCrimson;
-                calloutFg = WidgetTheme.BrushCrimson;
-                radius = new CornerRadius(11);
+                subFg = FrozenBrush(234, 168, 182);
+                calloutFg = WidgetTheme.BrushCrimsonBright;
             }
             else
             {
-                bg = FrozenBrush(15, 35, 66);
+                bg = FrozenBrush(13, 24, 38);
                 border = WidgetTheme.BrushCyan;
-                titleFg = WidgetTheme.BrushTextPrimary;
-                subFg = WidgetTheme.BrushCyan;
+                subFg = FrozenBrush(168, 206, 230);
                 calloutFg = WidgetTheme.BrushCyan;
-                radius = new CornerRadius(11);
             }
+        }
 
-            if (!string.IsNullOrEmpty(node.Callout))
+        private void DrawRichGraphNode(ForensicGraphNode node, Rect rect)
+        {
+            Brush bg, border, titleFg, subFg, calloutFg;
+            CornerRadius radius;
+            ResolveForensicNodePalette(node, out bg, out border, out titleFg, out subFg, out calloutFg, out radius);
+            Brush detailFg = FrozenBrush(226, 232, 240);
+            double normalThick = node.Kind == "Target" ? 2.0 : 1.4;
+
+            _liveNodeNormalBorders[node.Id] = border;
+            _liveNodeNormalThickness[node.Id] = normalThick;
+
+            // Compact Isolated Collapsed Pill rendering
+            if (_collapsedIsolatedIds.Contains(node.Id))
             {
-                TextBlock callout = WidgetTheme.MakeSingleLineText(
-                    node.Callout,
-                    9.2,
-                    FontWeights.Bold,
-                    calloutFg,
-                    WidgetTheme.FontMono);
-                Canvas.SetLeft(callout, rect.Left + 4);
-                Canvas.SetTop(callout, rect.Top - 14);
-                _nodeLayer.Children.Add(callout);
-                _liveNodeCallouts[node.Id] = callout;
+                Border pillBox = new Border
+                {
+                    Width = rect.Width,
+                    Height = 30.0,
+                    Background = BrushGoldPortFill,
+                    BorderBrush = BrushGoldSelect,
+                    BorderThickness = new Thickness(1.6),
+                    CornerRadius = new CornerRadius(15),
+                    Padding = new Thickness(10, 3, 10, 3),
+                    Cursor = Cursors.Hand,
+                    ToolTip = "Isolated collapsed probe: " + (node.Title ?? node.Id) + " — Click [+] to expand"
+                };
+                string capturedIsoId = node.Id;
+                StackPanel isoRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                isoRow.Children.Add(WidgetTheme.MakeSingleLineText("+  ", 12.0, FontWeights.Bold, BrushGoldSelect, WidgetTheme.FontMono));
+                isoRow.Children.Add(WidgetTheme.MakeSingleLineText(node.Title ?? "Collapsed Probe", 10.6, FontWeights.SemiBold, Brushes.White, WidgetTheme.FontMono));
+                pillBox.Child = isoRow;
+                pillBox.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    _collapsedIsolatedIds.Remove(capturedIsoId);
+                    if (_currentReport != null) RenderTopDownFlowGraph(_currentReport);
+                };
+                Canvas.SetLeft(pillBox, rect.Left);
+                Canvas.SetTop(pillBox, rect.Top);
+                _camera.NodeLayer.Children.Add(pillBox);
+                _liveNodeBoxes[node.Id] = pillBox;
+                return;
             }
 
-            string dragTip = "Click to expand full card details (Copy & Screenshot) · [−] collapses leg · Right-click to expand folded legs · Drag edges/corner to resize" +
+            string dragTip = "Click to select (click again or hit Inspect for full details) · Ctrl+Click multi-select · Drag to move in formation · [−] tucks into [+] port" +
                 (node.Pid > 0 && node.Kind != "Target" ? " · Double-click to pivot investigation" : "");
 
             Border box = new Border
@@ -2551,7 +4228,7 @@ namespace WinSecurePC.Widget
                 Height = rect.Height,
                 Background = bg,
                 BorderBrush = border,
-                BorderThickness = new Thickness(node.Kind == "Target" ? 2.0 : 1.4),
+                BorderThickness = new Thickness(normalThick),
                 CornerRadius = radius,
                 Padding = new Thickness(0),
                 ClipToBounds = true,
@@ -2559,12 +4236,13 @@ namespace WinSecurePC.Widget
                 ToolTip = dragTip
             };
 
-            // Click -> Expand Full-Detail Popup | Drag (>5px) -> Free Move Anywhere on Graph | Double-Click PID -> Pivot
             bool isPointerDown = false;
             bool hasDragged = false;
-            Point downScrollPt = new Point();
-            Point dragStartSurfacePt = new Point();
-            Rect dragStartRect = rect;
+            bool wasAlreadySingleSelected = false;
+            Point downViewportPt = new Point();
+            Point dragStartWorldPt = new Point();
+            Dictionary<string, Rect> groupStartRects = new Dictionary<string, Rect>(StringComparer.OrdinalIgnoreCase);
+
             string capturedId = node.Id;
             ForensicGraphNode capturedNode = node;
             int pivotPid = node.Pid;
@@ -2575,48 +4253,121 @@ namespace WinSecurePC.Widget
             box.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                if (e.ClickCount == 2 && canPivot)
+                bool ctrlHeld = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+                bool shiftHeld = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+
+                if (e.ClickCount == 2)
                 {
                     isPointerDown = false;
-                    CloseExpandedGraphNodePopup();
-                    string cleanName = pivotTitle;
-                    int paren = cleanName.IndexOf('(');
-                    if (paren > 0) cleanName = cleanName.Substring(0, paren).Trim();
-                    SetSearchTargetDisplay(pivotPid, cleanName, "");
-                    _requestInvestigation(pivotPid, cleanName, "");
+                    if (canPivot)
+                    {
+                        CloseExpandedGraphNodePopup();
+                        string cleanName = pivotTitle;
+                        int paren = cleanName.IndexOf('(');
+                        if (paren > 0) cleanName = cleanName.Substring(0, paren).Trim();
+                        SetSearchTargetDisplay(pivotPid, cleanName, "");
+                        _requestInvestigation(pivotPid, cleanName, "");
+                    }
+                    else
+                    {
+                        ShowExpandedGraphNodePopup(capturedNode, bg, normalBorder, subFg, calloutFg);
+                    }
                     return;
+                }
+
+                if (ctrlHeld || shiftHeld)
+                {
+                    if (_selectedNodeIds.Contains(capturedId))
+                    {
+                        _selectedNodeIds.Remove(capturedId);
+                        if (string.Equals(_primarySelectedNodeId, capturedId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _primarySelectedNodeId = null;
+                        }
+                    }
+                    else
+                    {
+                        _selectedNodeIds.Add(capturedId);
+                        _primarySelectedNodeId = capturedId;
+                    }
+                    UpdateSelectionVisuals();
+                    return;
+                }
+
+                wasAlreadySingleSelected = (_selectedNodeIds.Count == 1 && _selectedNodeIds.Contains(capturedId));
+                if (!_selectedNodeIds.Contains(capturedId))
+                {
+                    _selectedNodeIds.Clear();
+                    _selectedNodeIds.Add(capturedId);
+                    _primarySelectedNodeId = capturedId;
+                    UpdateSelectionVisuals();
+                }
+                else
+                {
+                    _primarySelectedNodeId = capturedId;
                 }
 
                 isPointerDown = true;
                 hasDragged = false;
-                downScrollPt = e.GetPosition(_graphScroll);
-                dragStartSurfacePt = e.GetPosition(_graphSurface);
-                dragStartRect = _liveNodeRects[capturedId];
-                Panel.SetZIndex(box, 100);
-                box.BorderBrush = Brushes.White;
+                downViewportPt = e.GetPosition(_camera.ViewportHost);
+                dragStartWorldPt = _camera.ScreenToWorld(downViewportPt);
+
+                groupStartRects.Clear();
+                foreach (string selId in _selectedNodeIds)
+                {
+                    Rect sr;
+                    if (_liveNodeRects.TryGetValue(selId, out sr))
+                    {
+                        groupStartRects[selId] = sr;
+                    }
+                }
+                if (!groupStartRects.ContainsKey(capturedId))
+                {
+                    groupStartRects[capturedId] = _liveNodeRects[capturedId];
+                }
+
+                Panel.SetZIndex(box, 95);
                 box.CaptureMouse();
             };
 
             box.MouseMove += delegate(object s, MouseEventArgs e)
             {
                 if (!isPointerDown) return;
+                Point curVpPt = e.GetPosition(_camera.ViewportHost);
                 if (!hasDragged)
                 {
-                    Point curScrollPt = e.GetPosition(_graphScroll);
-                    if ((curScrollPt - downScrollPt).Length < 5.0)
+                    if ((curVpPt - downViewportPt).Length < 5.0)
                     {
                         return;
                     }
                     hasDragged = true;
+                    _camera.AutoFit = false;
                     box.Cursor = Cursors.SizeAll;
                 }
 
-                Point cur = e.GetPosition(_graphSurface);
-                double nx = Math.Max(4.0, Math.Round(dragStartRect.Left + (cur.X - dragStartSurfacePt.X)));
-                double ny = Math.Max(15.0, Math.Round(dragStartRect.Top + (cur.Y - dragStartSurfacePt.Y)));
-                Rect moved = new Rect(nx, ny, dragStartRect.Width, dragStartRect.Height);
-                SetGraphNodePosition(capturedId, moved);
-                EnsureGraphSurfaceSpansFullViewport();
+                Point curWorld = _camera.ScreenToWorld(curVpPt);
+                double rawDx = curWorld.X - dragStartWorldPt.X;
+                double rawDy = curWorld.Y - dragStartWorldPt.Y;
+
+                Rect anchorStart = groupStartRects[capturedId];
+                double candLeft = anchorStart.Left + rawDx;
+                double candTop = anchorStart.Top + rawDy;
+
+                double snappedLeft, snappedTop;
+                double? guideX, guideY;
+                ComputeMagneticNodeSnap(capturedId, new Rect(candLeft, candTop, anchorStart.Width, anchorStart.Height), out snappedLeft, out snappedTop, out guideX, out guideY);
+
+                double finalDx = snappedLeft - anchorStart.Left;
+                double finalDy = snappedTop - anchorStart.Top;
+
+                foreach (KeyValuePair<string, Rect> kv in groupStartRects)
+                {
+                    Rect sr = kv.Value;
+                    SetGraphNodePosition(kv.Key, new Rect(Math.Round(sr.Left + finalDx), Math.Round(sr.Top + finalDy), sr.Width, sr.Height));
+                }
+
+                _camera.ShowSnapGuides(guideX, guideY, ComputeVisibleWorldBounds());
+                PositionAllPortPlusBadges();
                 RedrawGraphEdges(_currentReport);
             };
 
@@ -2625,18 +4376,39 @@ namespace WinSecurePC.Widget
                 if (!isPointerDown) return;
                 isPointerDown = false;
                 box.ReleaseMouseCapture();
-                box.BorderBrush = normalBorder;
+                _camera.HideSnapGuides();
                 box.Cursor = Cursors.Hand;
                 Panel.SetZIndex(box, 20);
                 e.Handled = true;
 
                 if (!hasDragged)
                 {
-                    ShowExpandedGraphNodePopup(capturedNode, bg, normalBorder, subFg, calloutFg);
+                    if (wasAlreadySingleSelected && !_camera.MarqueeModeEnabled)
+                    {
+                        ShowExpandedGraphNodePopup(capturedNode, bg, normalBorder, subFg, calloutFg);
+                    }
+                    else
+                    {
+                        UpdateSelectionVisuals();
+                    }
+                }
+                else
+                {
+                    foreach (string movedId in groupStartRects.Keys)
+                    {
+                        Rect curR;
+                        if (_liveNodeRects.TryGetValue(movedId, out curR))
+                        {
+                            SaveCustomPositionForActiveViewpoint(movedId, new Point(curR.Left, curR.Top));
+                        }
+                    }
+                    if (_refreshPopoutGraphCallback != null)
+                    {
+                        _refreshPopoutGraphCallback();
+                    }
                 }
             };
 
-            // Right-click opens dark tactical menu to expand collapsed cards & all sub-cards folded into this card
             box.MouseRightButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
@@ -2648,73 +4420,58 @@ namespace WinSecurePC.Widget
             };
 
             Grid cardHost = new Grid();
-
-            Grid inner = new Grid { Margin = new Thickness(9, 4, 7, 4), ClipToBounds = true };
+            Grid inner = new Grid { Margin = new Thickness(10, 5, 8, 5), ClipToBounds = true };
             inner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             inner.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             Grid topHdr = new Grid();
             topHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             topHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            topHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            TextBlock tTitle = WidgetTheme.MakeSingleLineText(node.Title ?? "—", 12.6, FontWeights.Bold, titleFg, WidgetTheme.FontMono);
-            SetColumn(tTitle, 0);
-            topHdr.Children.Add(tTitle);
-
-            TextBlock foldedTxt = WidgetTheme.MakeSingleLineText("+0 folded", 9.4, FontWeights.Bold, WidgetTheme.BrushAmber, WidgetTheme.FontMono);
-            Border foldedBadge = new Border
+            StackPanel hdrTextCol = new StackPanel();
+            if (!string.IsNullOrEmpty(node.Callout))
             {
-                Background = FrozenBrush(15, 23, 42),
-                BorderBrush = WidgetTheme.BrushAmber,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(3.5),
-                Padding = new Thickness(5, 0.5, 5, 0.5),
-                Margin = new Thickness(5, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Visibility = Visibility.Collapsed,
-                Cursor = Cursors.Hand,
-                Child = foldedTxt
-            };
-            foldedBadge.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-            {
-                e.Handled = true;
-                OpenNodeCollapseExpandContextMenu(capturedNode, foldedBadge);
-            };
-            SetColumn(foldedBadge, 1);
-            topHdr.Children.Add(foldedBadge);
-            _nodeFoldedBadgeBorders[node.Id] = foldedBadge;
-            _nodeFoldedBadgeTexts[node.Id] = foldedTxt;
+                hdrTextCol.Children.Add(WidgetTheme.MakeSingleLineText(
+                    node.Callout.ToUpperInvariant(),
+                    8.5,
+                    FontWeights.Bold,
+                    calloutFg,
+                    WidgetTheme.FontMono));
+            }
+            TextBlock tTitle = WidgetTheme.MakeSingleLineText(node.Title ?? "—", 11.4, FontWeights.Bold, titleFg, WidgetTheme.FontMono);
+            hdrTextCol.Children.Add(tTitle);
+            SetColumn(hdrTextCol, 0);
+            topHdr.Children.Add(hdrTextCol);
 
             TextBlock collapseGlyph = new TextBlock
             {
                 Text = "−",
                 FontFamily = WidgetTheme.FontMono,
-                FontSize = 11.5,
+                FontSize = 11.0,
                 FontWeight = FontWeights.Bold,
-                Foreground = titleFg,
+                Foreground = WidgetTheme.BrushTextSecondary,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, -1, 0, 0)
             };
             Border collapseBtn = new Border
             {
-                Width = 17,
-                Height = 15,
-                Background = new SolidColorBrush(Color.FromArgb(92, 6, 10, 20)),
-                BorderBrush = border,
+                Width = 18,
+                Height = 16,
+                Background = WidgetTheme.BrushInputBg,
+                BorderBrush = WidgetTheme.BrushBorder,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(3.5),
-                Margin = new Thickness(5, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Top,
                 Cursor = Cursors.Hand,
                 ToolTip = _nodeParentMap.ContainsKey(node.Id)
-                    ? "Collapse this card and its downstream leg into the previous card (Right-click previous card to expand)"
-                    : "Collapse / toggle downstream child legs into this root card (Right-click to expand)",
+                    ? "Collapse this card & leg into the previous card's glowing [+] connector port"
+                    : "Collapse downstream child legs into this card's glowing [+] port",
                 Child = collapseGlyph
             };
-            collapseBtn.MouseEnter += delegate { collapseBtn.BorderBrush = Brushes.White; };
-            collapseBtn.MouseLeave += delegate { collapseBtn.BorderBrush = normalBorder; };
+            collapseBtn.MouseEnter += delegate { collapseBtn.BorderBrush = normalBorder; collapseGlyph.Foreground = Brushes.White; };
+            collapseBtn.MouseLeave += delegate { collapseBtn.BorderBrush = WidgetTheme.BrushBorder; collapseGlyph.Foreground = WidgetTheme.BrushTextSecondary; };
             collapseBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
@@ -2724,35 +4481,35 @@ namespace WinSecurePC.Widget
             {
                 e.Handled = true;
             };
-            SetColumn(collapseBtn, 2);
+            SetColumn(collapseBtn, 1);
             topHdr.Children.Add(collapseBtn);
 
             SetRow(topHdr, 0);
             inner.Children.Add(topHdr);
 
-            StackPanel detailStack = new StackPanel { VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1, 4, 0) };
-            bool startTall = rect.Height >= 84.0;
+            StackPanel detailStack = new StackPanel { VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 1.5, 4, 0) };
+            bool startTall = rect.Height >= 88.0;
             TextBlock tSub = null;
             TextBlock d1 = null;
             TextBlock d2 = null;
 
             if (!string.IsNullOrEmpty(node.Subtitle))
             {
-                tSub = WidgetTheme.MakeSingleLineText(node.Subtitle, 10.9, FontWeights.SemiBold, subFg, WidgetTheme.FontUi);
+                tSub = WidgetTheme.MakeSingleLineText(node.Subtitle, 10.2, FontWeights.SemiBold, subFg, WidgetTheme.FontUi);
                 if (startTall) tSub.TextWrapping = TextWrapping.Wrap;
                 detailStack.Children.Add(tSub);
             }
 
             if (!string.IsNullOrEmpty(node.DetailLine1))
             {
-                d1 = WidgetTheme.MakeSingleLineText(node.DetailLine1, 10.6, FontWeights.Normal, detailFg, WidgetTheme.FontMono);
+                d1 = WidgetTheme.MakeSingleLineText(node.DetailLine1, 9.8, FontWeights.Normal, FrozenBrush(168, 184, 202), WidgetTheme.FontMono);
                 if (startTall) d1.TextWrapping = TextWrapping.Wrap;
                 detailStack.Children.Add(d1);
             }
 
             if (!string.IsNullOrEmpty(node.DetailLine2))
             {
-                d2 = WidgetTheme.MakeSingleLineText(node.DetailLine2, 10.6, FontWeights.Normal, detailFg, WidgetTheme.FontMono);
+                d2 = WidgetTheme.MakeSingleLineText(node.DetailLine2, 9.8, FontWeights.Normal, FrozenBrush(142, 160, 180), WidgetTheme.FontMono);
                 if (startTall) d2.TextWrapping = TextWrapping.Wrap;
                 detailStack.Children.Add(d2);
             }
@@ -2761,7 +4518,7 @@ namespace WinSecurePC.Widget
             inner.Children.Add(detailStack);
             cardHost.Children.Add(inner);
 
-            // Interactive Edge & Bottom-Right Corner Resize Thumbs
+            // Edge & Corner Resize Thumbs
             Thumb rightResizeThumb = new Thumb
             {
                 Width = 6,
@@ -2770,10 +4527,9 @@ namespace WinSecurePC.Widget
                 VerticalAlignment = VerticalAlignment.Stretch,
                 Opacity = 0.01,
                 Background = Brushes.Transparent,
-                Cursor = Cursors.SizeWE,
-                ToolTip = "Drag right edge to resize card width"
+                Cursor = Cursors.SizeWE
             };
-            WireGraphNodeResizeThumb(capturedId, box, normalBorder, rightResizeThumb, true, false, tTitle, tSub, d1, d2);
+            WireGraphNodeResizeThumb(capturedId, box, rightResizeThumb, true, false, tTitle, tSub, d1, d2);
             cardHost.Children.Add(rightResizeThumb);
 
             Thumb bottomResizeThumb = new Thumb
@@ -2784,10 +4540,9 @@ namespace WinSecurePC.Widget
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Opacity = 0.01,
                 Background = Brushes.Transparent,
-                Cursor = Cursors.SizeNS,
-                ToolTip = "Drag bottom edge to resize card height"
+                Cursor = Cursors.SizeNS
             };
-            WireGraphNodeResizeThumb(capturedId, box, normalBorder, bottomResizeThumb, false, true, tTitle, tSub, d1, d2);
+            WireGraphNodeResizeThumb(capturedId, box, bottomResizeThumb, false, true, tTitle, tSub, d1, d2);
             cardHost.Children.Add(bottomResizeThumb);
 
             Grid cornerResizeHost = new Grid
@@ -2797,7 +4552,7 @@ namespace WinSecurePC.Widget
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Bottom
             };
-            TextBlock cornerResizeGlyph = new TextBlock
+            cornerResizeHost.Children.Add(new TextBlock
             {
                 Text = "◢",
                 FontFamily = WidgetTheme.FontMono,
@@ -2809,31 +4564,153 @@ namespace WinSecurePC.Widget
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, 2, 1),
                 IsHitTestVisible = false
-            };
-            cornerResizeHost.Children.Add(cornerResizeGlyph);
-
+            });
             Thumb cornerResizeThumb = new Thumb
             {
                 Opacity = 0.01,
                 Background = Brushes.Transparent,
-                Cursor = Cursors.SizeNWSE,
-                ToolTip = "Drag corner to resize card"
+                Cursor = Cursors.SizeNWSE
             };
-            WireGraphNodeResizeThumb(capturedId, box, normalBorder, cornerResizeThumb, true, true, tTitle, tSub, d1, d2);
+            WireGraphNodeResizeThumb(capturedId, box, cornerResizeThumb, true, true, tTitle, tSub, d1, d2);
             cornerResizeHost.Children.Add(cornerResizeThumb);
             cardHost.Children.Add(cornerResizeHost);
 
             box.Child = cardHost;
             Canvas.SetLeft(box, rect.Left);
             Canvas.SetTop(box, rect.Top);
-            _nodeLayer.Children.Add(box);
+            Panel.SetZIndex(box, 20);
+            _camera.NodeLayer.Children.Add(box);
             _liveNodeBoxes[node.Id] = box;
+
+            // Glowing Gold "+" / "+N" Outgoing Connector Port Pill Badge
+            TextBlock portPlusTxt = WidgetTheme.MakeSingleLineText("+", 11.2, FontWeights.Bold, BrushGoldSelect, WidgetTheme.FontMono);
+            portPlusTxt.HorizontalAlignment = HorizontalAlignment.Center;
+            Border innerGoldPill = new Border
+            {
+                Background = BrushGoldPortFill,
+                BorderBrush = BrushGoldSelect,
+                BorderThickness = new Thickness(1.6),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(7, 1, 7, 1.5),
+                MinWidth = 22,
+                Child = portPlusTxt
+            };
+            Border outerGlowHost = new Border
+            {
+                Background = BrushGoldGlowRing,
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(2.2),
+                Visibility = Visibility.Collapsed,
+                Cursor = Cursors.Hand,
+                Child = innerGoldPill
+            };
+            outerGlowHost.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                ExpandAllFoldedChildrenOfParent(capturedId);
+            };
+            outerGlowHost.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+            };
+            outerGlowHost.MouseRightButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+            };
+            outerGlowHost.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                OpenNodeCollapseExpandContextMenu(capturedNode, outerGlowHost);
+            };
+            Panel.SetZIndex(outerGlowHost, 85);
+            _camera.NodeLayer.Children.Add(outerGlowHost);
+            _portPlusBadges[node.Id] = new PortPlusBadgeInfo
+            {
+                Pill = outerGlowHost,
+                Label = portPlusTxt,
+                HorizontalPort = false
+            };
+        }
+
+        private void ComputeMagneticNodeSnap(
+            string anchorId,
+            Rect candidate,
+            out double snappedLeft,
+            out double snappedTop,
+            out double? guideX,
+            out double? guideY)
+        {
+            snappedLeft = candidate.Left;
+            snappedTop = candidate.Top;
+            guideX = null;
+            guideY = null;
+
+            double bestDx = MagneticSnapPx + 0.5;
+            double bestDy = MagneticSnapPx + 0.5;
+            double candCx = candidate.Left + (candidate.Width * 0.5);
+            double candCy = candidate.Top + (candidate.Height * 0.5);
+
+            foreach (KeyValuePair<string, Rect> kv in _liveNodeRects)
+            {
+                if (string.Equals(kv.Key, anchorId, StringComparison.OrdinalIgnoreCase)) continue;
+                if (_selectedNodeIds.Contains(kv.Key)) continue;
+                if (IsNodeHiddenByCollapse(kv.Key)) continue;
+
+                Rect o = kv.Value;
+                double oCx = o.Left + (o.Width * 0.5);
+                double oCy = o.Top + (o.Height * 0.5);
+
+                // Left-to-Left, Right-to-Right, Center-X
+                double dLeft = Math.Abs(candidate.Left - o.Left);
+                if (dLeft <= MagneticSnapPx && dLeft < bestDx)
+                {
+                    bestDx = dLeft;
+                    snappedLeft = o.Left;
+                    guideX = o.Left;
+                }
+                double dRight = Math.Abs(candidate.Right - o.Right);
+                if (dRight <= MagneticSnapPx && dRight < bestDx)
+                {
+                    bestDx = dRight;
+                    snappedLeft = o.Right - candidate.Width;
+                    guideX = o.Right;
+                }
+                double dCx = Math.Abs(candCx - oCx);
+                if (dCx <= MagneticSnapPx && dCx < bestDx)
+                {
+                    bestDx = dCx;
+                    snappedLeft = oCx - (candidate.Width * 0.5);
+                    guideX = oCx;
+                }
+
+                // Top-to-Top, Bottom-to-Bottom, Center-Y
+                double dTop = Math.Abs(candidate.Top - o.Top);
+                if (dTop <= MagneticSnapPx && dTop < bestDy)
+                {
+                    bestDy = dTop;
+                    snappedTop = o.Top;
+                    guideY = o.Top;
+                }
+                double dBot = Math.Abs(candidate.Bottom - o.Bottom);
+                if (dBot <= MagneticSnapPx && dBot < bestDy)
+                {
+                    bestDy = dBot;
+                    snappedTop = o.Bottom - candidate.Height;
+                    guideY = o.Bottom;
+                }
+                double dCy = Math.Abs(candCy - oCy);
+                if (dCy <= MagneticSnapPx && dCy < bestDy)
+                {
+                    bestDy = dCy;
+                    snappedTop = oCy - (candidate.Height * 0.5);
+                    guideY = oCy;
+                }
+            }
         }
 
         private void WireGraphNodeResizeThumb(
             string nodeId,
             Border box,
-            Brush normalBorder,
             Thumb thumb,
             bool resizeW,
             bool resizeH,
@@ -2847,6 +4724,7 @@ namespace WinSecurePC.Widget
 
             thumb.DragStarted += delegate
             {
+                _camera.AutoFit = false;
                 Rect curR = _liveNodeRects[nodeId];
                 rawW = curR.Width;
                 rawH = curR.Height;
@@ -2881,24 +4759,63 @@ namespace WinSecurePC.Widget
                 if (d1 != null) d1.TextWrapping = wrapLines ? TextWrapping.Wrap : TextWrapping.NoWrap;
                 if (d2 != null) d2.TextWrapping = wrapLines ? TextWrapping.Wrap : TextWrapping.NoWrap;
 
-                EnsureGraphSurfaceSpansFullViewport();
+                PositionAllPortPlusBadges();
                 RedrawGraphEdges(_currentReport);
             };
 
             thumb.DragCompleted += delegate
             {
-                box.BorderBrush = normalBorder;
                 Panel.SetZIndex(box, 20);
-                EnsureGraphSurfaceSpansFullViewport();
+                UpdateSelectionVisuals();
+                PositionAllPortPlusBadges();
                 RedrawGraphEdges(_currentReport);
             };
         }
 
         private void OpenNodeCollapseExpandContextMenu(ForensicGraphNode node, UIElement placementTarget)
         {
+            OpenNodeCollapseExpandContextMenu(node, placementTarget, null);
+        }
+
+        private void OpenNodeCollapseExpandContextMenu(ForensicGraphNode node, UIElement placementTarget, LiveMapPopoutWindow hostPopout)
+        {
             if (node == null) return;
 
             ContextMenu menu = BuildDarkGraphContextMenu();
+
+            string inspectId = node.Id;
+            if (node.Pid > 0 && node.Kind != "Target" && _requestInvestigation != null)
+            {
+                int pivPid = node.Pid;
+                string pivName = node.Title ?? "";
+                int pr = pivName.IndexOf('(');
+                if (pr > 0) pivName = pivName.Substring(0, pr).Trim();
+                menu.Items.Add(BuildDarkGraphMenuItem("Analyze Process, Service, Registry & Binary (" + pivName + ")", WidgetTheme.BrushEmerald, true, delegate
+                {
+                    SetSearchTargetDisplay(pivPid, pivName, "");
+                    _requestInvestigation(pivPid, pivName, "");
+                }));
+            }
+            menu.Items.Add(BuildDarkGraphMenuItem("Inspect Full Card Details (Copy & Screenshot)", WidgetTheme.BrushCyan, true, delegate
+            {
+                if (hostPopout != null && hostPopout.IsLoaded)
+                {
+                    OpenForensicNodeModalInPopout(hostPopout, node);
+                }
+                else
+                {
+                    OpenNodeDetailShowcase(inspectId);
+                }
+            }));
+            if (_currentReport != null && _currentReport.ExecutableExists)
+            {
+                menu.Items.Add(BuildDarkGraphMenuItem("Analyze Current Binary on VirusTotal", WidgetTheme.BrushCrimsonBright, true, delegate
+                {
+                    OpenVirusTotalForCurrentBinary(null);
+                }));
+            }
+            menu.Items.Add(BuildDarkGraphMenuSeparator());
+
             List<string> foldedHere = new List<string>();
             List<string> kids;
             if (_nodeChildrenMap.TryGetValue(node.Id, out kids))
@@ -2941,7 +4858,7 @@ namespace WinSecurePC.Widget
                     List<string> copyFolded = new List<string>(foldedHere);
                     menu.Items.Add(BuildDarkGraphMenuItem(
                         string.Format("Expand All Collapsed Legs Folded Here ({0} legs · {1} cards)", foldedHere.Count, totalCardsHere),
-                        WidgetTheme.BrushCyan,
+                        BrushGoldSelect,
                         true,
                         delegate
                         {
@@ -2950,16 +4867,12 @@ namespace WinSecurePC.Widget
                                 RemoveSubtreeFromCollapsedSet(copyFolded[k]);
                             }
                             SyncCollapsedGraphVisibility();
-                            if (_setFooterNotice != null)
-                            {
-                                _setFooterNotice(string.Format("Expanded all {0} collapsed legs folded into \"{1}\".", copyFolded.Count, node.Title));
-                            }
                         }));
                 }
             }
             else
             {
-                menu.Items.Add(BuildDarkGraphMenuItem("No collapsed cards folded into this card", WidgetTheme.BrushTextMuted, false, null));
+                menu.Items.Add(BuildDarkGraphMenuItem("No collapsed cards tucked into this card", WidgetTheme.BrushTextMuted, false, null));
             }
 
             if (_nodeParentMap.ContainsKey(node.Id))
@@ -2982,10 +4895,16 @@ namespace WinSecurePC.Widget
                 menu.Items.Add(BuildDarkGraphMenuItem("Expand All Collapsed Cards in Graph", WidgetTheme.BrushCyan, true, delegate
                 {
                     _collapsedNodeIds.Clear();
+                    _collapsedIsolatedIds.Clear();
                     SyncCollapsedGraphVisibility();
-                    if (_setFooterNotice != null) _setFooterNotice("Expanded all collapsed cards across the Flow Graph.");
                 }));
             }
+
+            menu.Items.Add(BuildDarkGraphMenuSeparator());
+            menu.Items.Add(BuildDarkGraphMenuItem("Reset Map to Default (Tiered Flow & Auto-Fit)", WidgetTheme.BrushAmberBright, true, delegate
+            {
+                ResetMapToDefault();
+            }));
 
             menu.PlacementTarget = placementTarget;
             menu.Placement = PlacementMode.Bottom;
@@ -3074,7 +4993,7 @@ namespace WinSecurePC.Widget
             return mi;
         }
 
-        private void DrawArrowhead(Point tip, Vector direction, Brush fill)
+        private static void DrawArrowheadOn(Canvas edgeLayer, Point tip, Vector direction, Brush fill, double opacity)
         {
             if (direction.Length < 0.001) direction = new Vector(0, 1);
             direction.Normalize();
@@ -3085,12 +5004,13 @@ namespace WinSecurePC.Widget
             Polygon poly = new Polygon
             {
                 Fill = fill,
+                Opacity = opacity,
                 Points = new PointCollection(new Point[] { tip, b1, b2 })
             };
-            _edgeLayer.Children.Add(poly);
+            edgeLayer.Children.Add(poly);
         }
 
-        private void DrawEdgePillLabel(Point center, string text, Brush accent)
+        private static void DrawEdgePillLabelOn(Canvas edgeLayer, Point center, string text, Brush accent, double opacity)
         {
             Border tag = new Border
             {
@@ -3098,7 +5018,8 @@ namespace WinSecurePC.Widget
                 BorderBrush = accent,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(4),
-                Padding = new Thickness(6, 1.5, 6, 1.5)
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                Opacity = opacity
             };
             TextBlock tb = WidgetTheme.MakeSingleLineText(text, 9.8, FontWeights.Bold, accent, WidgetTheme.FontUi);
             tag.Child = tb;
@@ -3106,7 +5027,7 @@ namespace WinSecurePC.Widget
             Canvas.SetLeft(tag, center.X - (estW / 2.0));
             Canvas.SetTop(tag, center.Y - 10);
             Panel.SetZIndex(tag, 50);
-            _edgeLayer.Children.Add(tag);
+            edgeLayer.Children.Add(tag);
         }
 
         private static Point EvalCubicBezier(Point p0, Point p1, Point p2, Point p3, double t)
@@ -3129,11 +5050,18 @@ namespace WinSecurePC.Widget
             return br;
         }
 
+        private static SolidColorBrush FrozenAlphaBrush(byte a, byte r, byte g, byte b)
+        {
+            SolidColorBrush br = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+            br.Freeze();
+            return br;
+        }
+
         private static TextBlock AddMetricCell(Grid host, int col, string label, string val, Brush valBrush)
         {
             StackPanel sp = new StackPanel { Margin = new Thickness(0, 0, 8, 2) };
             sp.Children.Add(WidgetTheme.MakeSingleLineText(label, 10.1, FontWeights.SemiBold, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi));
-            TextBlock tb = WidgetTheme.MakeSingleLineText(val, 11.6, FontWeights.Bold, valBrush, WidgetTheme.FontMono);
+            TextBlock tb = WidgetTheme.MakeSingleLineText(val, 11.4, FontWeights.Bold, valBrush, WidgetTheme.FontMono);
             sp.Children.Add(tb);
             SetColumn(sp, col);
             host.Children.Add(sp);
@@ -3143,9 +5071,9 @@ namespace WinSecurePC.Widget
         private static TextBlock AddKeyValRow(StackPanel parent, string label, string val, Brush valBrush, bool allowWrap)
         {
             Grid g = new Grid { Margin = new Thickness(0, 2, 0, 2) };
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(142) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(122) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            TextBlock lbl = WidgetTheme.MakeSingleLineText(label, 10.6, FontWeights.SemiBold, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
+            TextBlock lbl = WidgetTheme.MakeSingleLineText(label, 10.4, FontWeights.SemiBold, WidgetTheme.BrushTextMuted, WidgetTheme.FontUi);
             lbl.VerticalAlignment = VerticalAlignment.Top;
             TextBlock tb;
             if (allowWrap)
@@ -3153,7 +5081,7 @@ namespace WinSecurePC.Widget
                 tb = new TextBlock
                 {
                     Text = val,
-                    FontSize = 11.0,
+                    FontSize = 10.8,
                     Foreground = valBrush,
                     FontFamily = WidgetTheme.FontUi,
                     TextWrapping = TextWrapping.Wrap
@@ -3161,7 +5089,7 @@ namespace WinSecurePC.Widget
             }
             else
             {
-                tb = WidgetTheme.MakeSingleLineText(val, 11.0, FontWeights.SemiBold, valBrush, WidgetTheme.FontMono);
+                tb = WidgetTheme.MakeSingleLineText(val, 10.8, FontWeights.SemiBold, valBrush, WidgetTheme.FontMono);
             }
             SetColumn(lbl, 0);
             SetColumn(tb, 1);
@@ -3220,7 +5148,6 @@ namespace WinSecurePC.Widget
             SetRowSpan(_nodePopupOverlay, 2);
             Panel.SetZIndex(_nodePopupOverlay, 3500);
 
-            // Clicking anywhere off the popup card on the backdrop closes the popup!
             _nodePopupOverlay.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (_nodePopupCard != null && !_nodePopupCard.IsMouseOver)
@@ -3258,7 +5185,6 @@ namespace WinSecurePC.Widget
                 VerticalAlignment = VerticalAlignment.Center,
                 ClipToBounds = true
             };
-            // Prevent clicks inside the popup card from bubbling to the dismiss backdrop
             _nodePopupCard.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
@@ -3316,16 +5242,13 @@ namespace WinSecurePC.Widget
 
             _nodePopupCopyBtn = WidgetTheme.MakeTacticalButton("Copy", WidgetTheme.BrushCyan, WidgetTheme.BrushCyanDim, WidgetTheme.BrushCyan, new Thickness(11, 4, 11, 4));
             _nodePopupCopyBtn.Margin = new Thickness(0, 0, 6, 0);
-            _nodePopupCopyBtn.ToolTip = "Copy all full card forensic details to clipboard";
             _nodePopupCopyBtn.Click += delegate { CopyActivePopupNodeToClipboard(); };
 
             Button screenshotBtn = WidgetTheme.MakeTacticalButton("Screenshot", WidgetTheme.BrushEmerald, WidgetTheme.BrushEmeraldDim, WidgetTheme.BrushEmerald, new Thickness(11, 4, 11, 4));
             screenshotBtn.Margin = new Thickness(0, 0, 8, 0);
-            screenshotBtn.ToolTip = "Capture a PNG screenshot of this forensic card and choose where to save it";
             screenshotBtn.Click += delegate { SaveActivePopupNodeScreenshotInteractive(); };
 
             Button closeXBtn = WidgetTheme.MakeTacticalButton("X", WidgetTheme.BrushCrimson, WidgetTheme.BrushCardAltBg, WidgetTheme.BrushCrimson, new Thickness(10, 4, 10, 4));
-            closeXBtn.ToolTip = "Close expanded card view (or click anywhere outside this card)";
             closeXBtn.Click += delegate { CloseExpandedGraphNodePopup(); };
 
             btnBar.Children.Add(_nodePopupCopyBtn);
@@ -3437,10 +5360,10 @@ namespace WinSecurePC.Widget
                 ForensicGraphNode n = _currentReport.GraphNodes[i];
                 if (n != null && string.Equals(n.Id, nodeId, StringComparison.OrdinalIgnoreCase))
                 {
-                    Brush hBg = n.Kind == "AdFrame" ? FrozenBrush(113, 63, 18) : WidgetTheme.BrushHeaderBg;
-                    Brush bBr = n.Kind == "AdFrame" ? FrozenBrush(250, 204, 21) : WidgetTheme.BrushCyan;
-                    Brush sBr = n.Kind == "AdFrame" ? FrozenBrush(254, 240, 138) : WidgetTheme.BrushTextSecondary;
-                    ShowExpandedGraphNodePopup(n, hBg, bBr, sBr, bBr);
+                    Brush hBg, bBr, tFg, sBr, cBr;
+                    CornerRadius rad;
+                    ResolveForensicNodePalette(n, out hBg, out bBr, out tFg, out sBr, out cBr, out rad);
+                    ShowExpandedGraphNodePopup(n, hBg, bBr, sBr, cBr);
                     return;
                 }
             }
@@ -3486,7 +5409,6 @@ namespace WinSecurePC.Widget
             int pxW = (int)Math.Max(320, Math.Ceiling(_nodePopupCard.ActualWidth));
             int pxH = (int)Math.Max(180, Math.Ceiling(_nodePopupCard.ActualHeight));
 
-            // Render _nodePopupCard via VisualBrush into (0, 0, pxW, pxH) so centered parent offsets never crop the card!
             DrawingVisual dv = new DrawingVisual();
             using (DrawingContext dc = dv.RenderOpen())
             {
@@ -3545,7 +5467,7 @@ namespace WinSecurePC.Widget
                         _setFooterNotice("Saved forensic card screenshot -> " + dlg.FileName);
                     }
                 }
-                    catch (Exception ex)
+                catch (Exception ex)
                 {
                     if (_setFooterNotice != null)
                     {
@@ -3556,121 +5478,13 @@ namespace WinSecurePC.Widget
         }
 
         // =========================================================================
-        // SCREENSHOT / SAVE CURRENTLY DISPLAYED FLOW GRAPH AS PHOTO (EXCLUDES COLLAPSED LEGS)
+        // SCREENSHOT / SAVE CURRENTLY DISPLAYED FLOW GRAPH AS PHOTO
         // =========================================================================
         private RenderTargetBitmap RenderDisplayedFlowGraphBitmap()
         {
-            if (_graphSurface == null) return null;
-
+            if (_camera == null) return null;
             SyncCollapsedGraphVisibility();
-
-            double minX = double.MaxValue;
-            double minY = double.MaxValue;
-            double maxX = 0.0;
-            double maxY = 0.0;
-            int visibleCount = 0;
-
-            foreach (KeyValuePair<string, Rect> kv in _liveNodeRects)
-            {
-                if (IsNodeHiddenByCollapse(kv.Key)) continue;
-                visibleCount++;
-                Rect r = kv.Value;
-                double topBound = _liveNodeCallouts.ContainsKey(kv.Key) ? (r.Top - 18.0) : (r.Top - 6.0);
-                if (r.Left - 14.0 < minX) minX = r.Left - 14.0;
-                if (topBound < minY) minY = topBound;
-                if (r.Right + 14.0 > maxX) maxX = r.Right + 14.0;
-                if (r.Bottom + 14.0 > maxY) maxY = r.Bottom + 14.0;
-            }
-
-            if (_edgeLayer != null)
-            {
-                for (int i = 0; i < _edgeLayer.Children.Count; i++)
-                {
-                    Border pill = _edgeLayer.Children[i] as Border;
-                    if (pill == null || pill.Visibility != Visibility.Visible) continue;
-                    double px = Canvas.GetLeft(pill);
-                    double py = Canvas.GetTop(pill);
-                    double pw = pill.ActualWidth > 0 ? pill.ActualWidth : 90.0;
-                    double ph = pill.ActualHeight > 0 ? pill.ActualHeight : 20.0;
-                    if (!double.IsNaN(px) && visibleCount > 0)
-                    {
-                        if (px - 10.0 < minX) minX = px - 10.0;
-                        if (px + pw + 10.0 > maxX) maxX = px + pw + 10.0;
-                    }
-                    if (!double.IsNaN(py) && visibleCount > 0)
-                    {
-                        if (py - 10.0 < minY) minY = py - 10.0;
-                        if (py + ph + 10.0 > maxY) maxY = py + ph + 10.0;
-                    }
-                }
-            }
-
-            double cropX;
-            double cropY;
-            double cropW;
-            double cropH;
-
-            if (visibleCount == 0)
-            {
-                cropX = 0.0;
-                cropY = 0.0;
-                cropW = Math.Max(360.0, _graphSurface.ActualWidth > 0 ? _graphSurface.ActualWidth : _graphSurface.Width);
-                cropH = Math.Max(140.0, _graphSurface.ActualHeight > 0 ? _graphSurface.ActualHeight : _graphSurface.Height);
-            }
-            else
-            {
-                cropX = Math.Max(0.0, Math.Floor(minX));
-                cropY = Math.Max(0.0, Math.Floor(minY));
-                cropW = Math.Max(240.0, Math.Ceiling(maxX - cropX));
-                cropH = Math.Max(90.0, Math.Ceiling(maxY - cropY));
-            }
-
-            double prevScaleX = _graphScale != null ? _graphScale.ScaleX : 1.0;
-            double prevScaleY = _graphScale != null ? _graphScale.ScaleY : 1.0;
-            try
-            {
-                if (_graphScale != null)
-                {
-                    _graphScale.ScaleX = 1.0;
-                    _graphScale.ScaleY = 1.0;
-                }
-                if (_graphSurface.Width < cropX + cropW) _graphSurface.Width = cropX + cropW;
-                if (_graphSurface.Height < cropY + cropH) _graphSurface.Height = cropY + cropH;
-                _graphSurface.UpdateLayout();
-
-                double exportScale = WidgetTheme.ClampSafe(Math.Max(1.15, _zoomFactor), 1.0, 2.0);
-                int padPx = 16;
-                int bodyW = (int)Math.Max(240, Math.Round(cropW * exportScale));
-                int bodyH = (int)Math.Max(90, Math.Round(cropH * exportScale));
-                int totalW = bodyW + (padPx * 2);
-                int totalH = bodyH + (padPx * 2);
-
-                DrawingVisual dv = new DrawingVisual();
-                using (DrawingContext dc = dv.RenderOpen())
-                {
-                    dc.DrawRectangle(WidgetTheme.BrushInputBg, new Pen(WidgetTheme.BrushBorderBright, 1.5), new Rect(0, 0, totalW, totalH));
-                    VisualBrush vb = new VisualBrush(_graphSurface)
-                    {
-                        Viewbox = new Rect(cropX, cropY, cropW, cropH),
-                        ViewboxUnits = BrushMappingMode.Absolute,
-                        Stretch = Stretch.Fill
-                    };
-                    dc.DrawRectangle(vb, null, new Rect(padPx, padPx, bodyW, bodyH));
-                }
-
-                RenderTargetBitmap rtb = new RenderTargetBitmap(totalW, totalH, 96, 96, PixelFormats.Pbgra32);
-                rtb.Render(dv);
-                return rtb;
-            }
-            finally
-            {
-                if (_graphScale != null)
-                {
-                    _graphScale.ScaleX = prevScaleX;
-                    _graphScale.ScaleY = prevScaleY;
-                }
-                _graphSurface.UpdateLayout();
-            }
+            return _camera.ExportVisibleWorldBitmap();
         }
 
         public void SaveDisplayedFlowGraphToFile(string filePath)

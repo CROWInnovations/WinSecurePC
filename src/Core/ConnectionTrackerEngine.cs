@@ -59,7 +59,71 @@ namespace WinSecurePC.Core
             public uint owningPid;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_UDPROW_OWNER_PID
+        {
+            public uint localAddr;
+            public uint localPort;
+            public uint owningPid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_UDP6ROW_OWNER_PID
+        {
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] localAddr;
+            public uint localScopeId;
+            public uint localPort;
+            public uint owningPid;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WTS_SESSION_INFO
+        {
+            public int SessionId;
+            public IntPtr pWinStationName;
+            public int State; // 0 = WTSActive
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WTS_CLIENT_ADDRESS
+        {
+            public uint AddressFamily;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 20)]
+            public byte[] Address;
+        }
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSEnumerateSessions(
+            IntPtr hServer,
+            int Reserved,
+            int Version,
+            out IntPtr ppSessionInfo,
+            out int pCount);
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(
+            IntPtr hServer,
+            int sessionId,
+            int wtsInfoClass,
+            out IntPtr ppBuffer,
+            out uint pBytesReturned);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr pMemory);
+
+        private readonly string _baseDir;
+        private readonly string _dataDir;
         private readonly string _policyPath;
+        private readonly PqcVaultEngine _pqcVault;
+        private readonly object _pqcSyncLock = new object();
+        private readonly object _pqcQueueLock = new object();
+        private int _pqcDirtyVersion;
+        private int _pqcSealedVersion;
+        private string _pendingPqcAction = "policy:update";
+        private bool _pendingPqcIncludeSlh;
+        private bool _pqcWorkerActive;
+        private volatile bool _disposing;
         private readonly GeoIpDatabase _geoDb;
         private readonly ProcessInspector _procInspector;
         private readonly DnsCacheResolver _dnsResolver;
@@ -67,6 +131,7 @@ namespace WinSecurePC.Core
         private readonly WfpFirewallManager _wfp;
         private readonly NetworkProfileInspector _netInspector;
         private readonly EventLogStore _logStore;
+        private readonly AccessTopologyEngine _accessEngine;
 
         private readonly object _stateLock = new object();
         private SecurityPolicyConfig _policy;
@@ -75,6 +140,9 @@ namespace WinSecurePC.Core
         private readonly HashSet<string> _seenSessions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _sessionFirstSeenUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _recentBlockDedup = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _mockProtectedManagementIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private DateTime _lastWtsProbeUtc = DateTime.MinValue;
+        private List<string> _cachedWtsRemoteClientIps = new List<string>();
 
         private readonly int[] _allowedSparkline = new int[30];
         private readonly int[] _blockedSparkline = new int[30];
@@ -99,6 +167,11 @@ namespace WinSecurePC.Core
         public EventLogStore LogStore { get { return _logStore; } }
         public GeoIpDatabase GeoDb { get { return _geoDb; } }
         public TlsCertificateVerifier TlsVerifier { get { return _tlsVerifier; } }
+        public AccessTopologyEngine AccessEngine { get { return _accessEngine; } }
+        public PqcVaultEngine PqcVault { get { return _pqcVault; } }
+
+        private static string _cachedHostOsDisplay;
+        private static string _cachedHostBuildBase;
 
         static ConnectionTrackerEngine()
         {
@@ -112,21 +185,25 @@ namespace WinSecurePC.Core
 
         public ConnectionTrackerEngine(string baseDir)
         {
+            _baseDir = baseDir;
             string dataDir = Path.Combine(baseDir, "data");
+            _dataDir = dataDir;
             string logDir = Path.Combine(baseDir, "logs");
             if (!Directory.Exists(dataDir)) { try { Directory.CreateDirectory(dataDir); } catch { } }
             AdminPrivilegeGuard.EnforceReadOnlyForStandardUsers(dataDir);
             AdminPrivilegeGuard.EnforceReadOnlyForStandardUsers(logDir);
             _policyPath = Path.Combine(dataDir, "policy.json");
 
+            _pqcVault = new PqcVaultEngine(dataDir);
             _geoDb = GeoIpDatabase.Load(Path.Combine(dataDir, "geoip.bin"));
             _procInspector = new ProcessInspector();
             _dnsResolver = new DnsCacheResolver(dataDir);
             _tlsVerifier = new TlsCertificateVerifier();
             _wfp = new WfpFirewallManager();
             _netInspector = new NetworkProfileInspector();
-            _logStore = new EventLogStore(logDir);
-            _policy = SecurityPolicyConfig.LoadOrCreate(_policyPath);
+            _logStore = new EventLogStore(logDir, dataDir);
+            _policy = LoadOrSelfHealPolicyWithPqc();
+            _accessEngine = new AccessTopologyEngine(dataDir, logDir, _geoDb, GetLiveConnectionsCopy, _logStore);
 
             List<FirewallEventRecord> persisted = _logStore.LoadRecentBlockedEvents(150);
             for (int i = persisted.Count - 1; i >= 0; i--)
@@ -136,13 +213,181 @@ namespace WinSecurePC.Core
             }
         }
 
+        private SecurityPolicyConfig LoadOrSelfHealPolicyWithPqc()
+        {
+            SecurityPolicyConfig loaded;
+            if (SecurityPolicyConfig.TryLoadExisting(_policyPath, out loaded) && loaded != null)
+            {
+                string sealedEnv = Path.Combine(_dataDir, "policy.json.pqc.json");
+                if (!File.Exists(sealedEnv) || _pqcVault.GetStatus().CheckpointsCount == 0)
+                {
+                    _pqcVault.SealArtifactAndRecordCheckpoint("policy.json", loaded.ToJson(), "pqc-vault:baseline", true);
+                }
+                return loaded;
+            }
+
+            string recoveredJson;
+            SecurityPolicyConfig recoveredPolicy;
+            if (_pqcVault.TryUnsealArtifact("policy.json", out recoveredJson) &&
+                SecurityPolicyConfig.TryDeserializeJson(recoveredJson, out recoveredPolicy) &&
+                recoveredPolicy != null)
+            {
+                try { recoveredPolicy.Save(_policyPath); } catch { }
+                _logStore.AppendAppLog("pqc-self-heal", "Recovered corrupted/missing policy.json from verified CNSA 2.0 PQC Vault envelope.");
+                _pqcVault.RecordAuditCheckpoint("pqc-vault:self-heal-policy", "Restored policy.json from verified PQC envelope", true);
+                return recoveredPolicy;
+            }
+
+            SecurityPolicyConfig fresh = SecurityPolicyConfig.LoadOrCreate(_policyPath);
+            _pqcVault.SealArtifactAndRecordCheckpoint("policy.json", fresh.ToJson(), "pqc-vault:genesis-policy", true);
+            return fresh;
+        }
+
+        private void QueueCoalescedPolicySeal(string eventAction, bool includeSecondarySlhRoot)
+        {
+            if (_disposing) return;
+            bool shouldSpawn = false;
+            lock (_pqcQueueLock)
+            {
+                _pqcDirtyVersion++;
+                if (!string.IsNullOrEmpty(eventAction)) _pendingPqcAction = eventAction;
+                if (includeSecondarySlhRoot) _pendingPqcIncludeSlh = true;
+                if (!_pqcWorkerActive)
+                {
+                    _pqcWorkerActive = true;
+                    shouldSpawn = true;
+                }
+            }
+            if (shouldSpawn)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    DrainPendingPolicySeals();
+                });
+            }
+        }
+
+        private void DrainPendingPolicySeals()
+        {
+            try
+            {
+                while (true)
+                {
+                    int targetVer;
+                    string action;
+                    bool useSlh;
+                    lock (_pqcQueueLock)
+                    {
+                        if (_pqcSealedVersion >= _pqcDirtyVersion)
+                        {
+                            _pqcWorkerActive = false;
+                            return;
+                        }
+                        targetVer = _pqcDirtyVersion;
+                        action = _pendingPqcAction;
+                        useSlh = _pendingPqcIncludeSlh;
+                        _pendingPqcIncludeSlh = false;
+                    }
+
+                    lock (_pqcSyncLock)
+                    {
+                        if (_pqcSealedVersion < targetVer)
+                        {
+                            string latestJson;
+                            lock (_stateLock)
+                            {
+                                latestJson = _policy.ToJson();
+                            }
+                            _pqcVault.SealArtifactAndRecordCheckpoint("policy.json", latestJson, action, useSlh);
+                            lock (_pqcQueueLock)
+                            {
+                                if (targetVer > _pqcSealedVersion) _pqcSealedVersion = targetVer;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                lock (_pqcQueueLock)
+                {
+                    _pqcWorkerActive = false;
+                }
+            }
+        }
+
+        public void FlushPendingPolicySeals()
+        {
+            // Synchronously drain & wait for any in-flight PQC seal worker to finish
+            for (int guard = 0; guard < 4; guard++)
+            {
+                int dirtyNow;
+                int sealedNow;
+                lock (_pqcQueueLock)
+                {
+                    dirtyNow = _pqcDirtyVersion;
+                    sealedNow = _pqcSealedVersion;
+                }
+                if (sealedNow >= dirtyNow)
+                {
+                    lock (_pqcSyncLock) { }
+                    lock (_pqcQueueLock)
+                    {
+                        if (_pqcSealedVersion >= _pqcDirtyVersion) break;
+                    }
+                }
+
+                string action;
+                bool useSlh;
+                int targetVer;
+                lock (_pqcQueueLock)
+                {
+                    targetVer = _pqcDirtyVersion;
+                    action = _pendingPqcAction;
+                    useSlh = _pendingPqcIncludeSlh;
+                    _pendingPqcIncludeSlh = false;
+                }
+                lock (_pqcSyncLock)
+                {
+                    if (_pqcSealedVersion < targetVer)
+                    {
+                        string latestJson;
+                        lock (_stateLock)
+                        {
+                            latestJson = _policy.ToJson();
+                        }
+                        _pqcVault.SealArtifactAndRecordCheckpoint("policy.json", latestJson, action, useSlh);
+                        lock (_pqcQueueLock)
+                        {
+                            if (targetVer > _pqcSealedVersion) _pqcSealedVersion = targetVer;
+                        }
+                    }
+                }
+            }
+        }
+
+        public bool VerifyPqcVaultNow(out string reportMessage)
+        {
+            FlushPendingPolicySeals();
+            bool ok = _pqcVault.VerifyVaultAndChainIntegrity(out reportMessage);
+            _logStore.AppendAppLog("pqc-verify", reportMessage);
+            return ok;
+        }
+
         public void Start()
         {
             _wfp.InitializeEngine();
             _wasMonitorOnly = _policy.IsMonitorOnlyActive(DateTime.UtcNow);
             _wfp.QueueApplyPolicy(_geoDb, ClonePolicy(_policy));
             TryStartSecurityEventDropWatcher();
+            _accessEngine.Start();
             _netInspector.SampleNow();
+            _logStore.AppendAppLog("service", string.Format("WinSecurePC engine v{0} started (PID={1}, WFP={2}, Countries={3}, PQC={4})",
+                AppConstants.Version,
+                System.Diagnostics.Process.GetCurrentProcess().Id,
+                _wfp.IsKernelActive ? "Enforcing" : "Monitor",
+                _geoDb.CountriesCount,
+                _pqcVault.GetStatus().PqcTier));
 
             PollOnce();
             _pollTimer = new Timer(OnTimerTick, null, 1500, 1500);
@@ -264,6 +509,7 @@ namespace WinSecurePC.Core
                     try { _policy.Save(_policyPath); } catch { }
                     _wasMonitorOnly = monitorNow;
                     _wfp.QueueApplyPolicy(_geoDb, ClonePolicy(_policy));
+                    QueueCoalescedPolicySeal("policy:auto-expiry-rearm", false);
                 }
                 else
                 {
@@ -295,10 +541,12 @@ namespace WinSecurePC.Core
                 }
             }
 
-            // 2. Snapshot active TCPv4 + TCPv6 connections
+            // 2. Snapshot active TCPv4 + TCPv6 + UDP (including UDP/3389 RDP Shortpath) with unified dual-stack listener attribution
             List<ConnectionRecord> active = new List<ConnectionRecord>(128);
-            CollectTcpV4(active, policySnapshot, nowUtc);
-            CollectTcpV6(active, policySnapshot, nowUtc);
+            HashSet<int> unifiedTcpListenPorts = CollectUnifiedTcpListenPorts();
+            CollectTcpV4(active, unifiedTcpListenPorts, policySnapshot, nowUtc);
+            CollectTcpV6(active, unifiedTcpListenPorts, policySnapshot, nowUtc);
+            CollectActiveUdpEndpoints(active, policySnapshot, nowUtc);
 
             // Sort deterministically: BLOCKED/MONITOR first, external public IPs before LAN, then process + DST + SRC + Key
             active.Sort(CompareConnections);
@@ -321,7 +569,7 @@ namespace WinSecurePC.Core
                 int allowedCount = 0;
                 for (int i = 0; i < active.Count; i++)
                 {
-                    if (active[i].Verdict == "ALLOWED") allowedCount++;
+                    if (!active[i].IsIgnoredNoise && active[i].Verdict == "ALLOWED") allowedCount++;
                 }
 
                 ShiftSparkline(_allowedSparkline, allowedCount);
@@ -352,7 +600,62 @@ namespace WinSecurePC.Core
             return string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
         }
 
-        private void CollectTcpV4(List<ConnectionRecord> sink, SecurityPolicyConfig policy, DateTime nowUtc)
+        private HashSet<int> CollectUnifiedTcpListenPorts()
+        {
+            HashSet<int> listenPorts = new HashSet<int>();
+
+            // TCPv4 LISTEN ports
+            int len4 = 0;
+            GetExtendedTcpTable(IntPtr.Zero, ref len4, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (len4 > 0)
+            {
+                IntPtr buf4 = Marshal.AllocHGlobal(len4);
+                try
+                {
+                    if (GetExtendedTcpTable(buf4, ref len4, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == 0)
+                    {
+                        int count = Marshal.ReadInt32(buf4);
+                        IntPtr ptr = IntPtr.Add(buf4, 4);
+                        int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+                        for (int i = 0; i < count; i++)
+                        {
+                            MIB_TCPROW_OWNER_PID r = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(ptr, typeof(MIB_TCPROW_OWNER_PID));
+                            ptr = IntPtr.Add(ptr, rowSize);
+                            if (r.state == 2) listenPorts.Add(NetworkPortToHost(r.localPort));
+                        }
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf4); }
+            }
+
+            // TCPv6 LISTEN ports (dual-stack [::]:3389 / [::]:22 listeners accept IPv4-mapped clients too)
+            int len6 = 0;
+            GetExtendedTcpTable(IntPtr.Zero, ref len6, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (len6 > 0)
+            {
+                IntPtr buf6 = Marshal.AllocHGlobal(len6);
+                try
+                {
+                    if (GetExtendedTcpTable(buf6, ref len6, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == 0)
+                    {
+                        int count = Marshal.ReadInt32(buf6);
+                        IntPtr ptr = IntPtr.Add(buf6, 4);
+                        int rowSize = Marshal.SizeOf(typeof(MIB_TCP6ROW_OWNER_PID));
+                        for (int i = 0; i < count; i++)
+                        {
+                            MIB_TCP6ROW_OWNER_PID r = (MIB_TCP6ROW_OWNER_PID)Marshal.PtrToStructure(ptr, typeof(MIB_TCP6ROW_OWNER_PID));
+                            ptr = IntPtr.Add(ptr, rowSize);
+                            if (r.state == 2) listenPorts.Add(NetworkPortToHost(r.localPort));
+                        }
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf6); }
+            }
+
+            return listenPorts;
+        }
+
+        private void CollectTcpV4(List<ConnectionRecord> sink, HashSet<int> listenPorts, SecurityPolicyConfig policy, DateTime nowUtc)
         {
             int bufLen = 0;
             GetExtendedTcpTable(IntPtr.Zero, ref bufLen, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
@@ -367,19 +670,6 @@ namespace WinSecurePC.Core
                 int count = Marshal.ReadInt32(buf);
                 IntPtr firstRowPtr = IntPtr.Add(buf, 4);
                 int rowSize = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
-
-                // Pass 1: record local LISTEN ports so inbound server sockets vs outbound client sockets have exact SRC/DST
-                HashSet<int> listenPorts = new HashSet<int>();
-                IntPtr scanPtr = firstRowPtr;
-                for (int i = 0; i < count; i++)
-                {
-                    MIB_TCPROW_OWNER_PID r = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(scanPtr, typeof(MIB_TCPROW_OWNER_PID));
-                    scanPtr = IntPtr.Add(scanPtr, rowSize);
-                    if (r.state == 2)
-                    {
-                        listenPorts.Add(NetworkPortToHost(r.localPort));
-                    }
-                }
 
                 IntPtr rowPtr = firstRowPtr;
                 for (int i = 0; i < count; i++)
@@ -399,7 +689,7 @@ namespace WinSecurePC.Core
                     if (IPAddress.IsLoopback(remoteIp)) continue;
 
                     bool isInbound = listenPorts.Contains(localPort) && localPort != remotePort;
-                    EvaluateAndRecordSocket("TCP", localIp.ToString(), localIp.ToString() + ":" + localPort, remoteIp, remotePort, isInbound, (int)row.owningPid, TcpStateLabel(row.state), sink, policy, nowUtc);
+                    EvaluateAndRecordSocket("TCP", localIp.ToString(), localIp.ToString() + ":" + localPort, remoteIp, remotePort, localPort, isInbound, (int)row.owningPid, TcpStateLabel(row.state), sink, policy, nowUtc);
                 }
             }
             finally
@@ -408,7 +698,7 @@ namespace WinSecurePC.Core
             }
         }
 
-        private void CollectTcpV6(List<ConnectionRecord> sink, SecurityPolicyConfig policy, DateTime nowUtc)
+        private void CollectTcpV6(List<ConnectionRecord> sink, HashSet<int> listenPorts, SecurityPolicyConfig policy, DateTime nowUtc)
         {
             int bufLen = 0;
             GetExtendedTcpTable(IntPtr.Zero, ref bufLen, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
@@ -424,18 +714,6 @@ namespace WinSecurePC.Core
                 IntPtr firstRowPtr = IntPtr.Add(buf, 4);
                 int rowSize = Marshal.SizeOf(typeof(MIB_TCP6ROW_OWNER_PID));
 
-                HashSet<int> listenPorts = new HashSet<int>();
-                IntPtr scanPtr = firstRowPtr;
-                for (int i = 0; i < count; i++)
-                {
-                    MIB_TCP6ROW_OWNER_PID r = (MIB_TCP6ROW_OWNER_PID)Marshal.PtrToStructure(scanPtr, typeof(MIB_TCP6ROW_OWNER_PID));
-                    scanPtr = IntPtr.Add(scanPtr, rowSize);
-                    if (r.state == 2)
-                    {
-                        listenPorts.Add(NetworkPortToHost(r.localPort));
-                    }
-                }
-
                 IntPtr rowPtr = firstRowPtr;
                 for (int i = 0; i < count; i++)
                 {
@@ -443,20 +721,217 @@ namespace WinSecurePC.Core
                     rowPtr = IntPtr.Add(rowPtr, rowSize);
 
                     if (row.state == 2 || row.state == 11 || row.state == 12 || row.remoteAddr == null) continue;
-                    IPAddress remoteIp = new IPAddress(row.remoteAddr);
-                    if (IPAddress.IsLoopback(remoteIp) || remoteIp.Equals(IPAddress.IPv6Any)) continue;
+                    IPAddress remoteIp = GeoIpDatabase.UnwrapIpv4Mapped(new IPAddress(row.remoteAddr));
+                    if (IPAddress.IsLoopback(remoteIp) || remoteIp.Equals(IPAddress.IPv6Any) || remoteIp.Equals(IPAddress.Any)) continue;
 
-                    IPAddress localIp = new IPAddress(row.localAddr);
+                    IPAddress localIp = GeoIpDatabase.UnwrapIpv4Mapped(new IPAddress(row.localAddr));
                     int localPort = NetworkPortToHost(row.localPort);
                     int remotePort = NetworkPortToHost(row.remotePort);
                     bool isInbound = listenPorts.Contains(localPort) && localPort != remotePort;
 
-                    EvaluateAndRecordSocket("TCP6", localIp.ToString(), "[" + localIp + "]:" + localPort, remoteIp, remotePort, isInbound, (int)row.owningPid, TcpStateLabel(row.state), sink, policy, nowUtc);
+                    string protoLabel = remoteIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "TCP" : "TCP6";
+                    string localEpFormatted = FormatEndpoint(localIp.ToString(), localPort.ToString());
+                    EvaluateAndRecordSocket(protoLabel, localIp.ToString(), localEpFormatted, remoteIp, remotePort, localPort, isInbound, (int)row.owningPid, TcpStateLabel(row.state), sink, policy, nowUtc);
                 }
             }
             finally
             {
                 Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        private List<string> GetActiveWtsRemoteClientIps(DateTime nowUtc)
+        {
+            lock (_stateLock)
+            {
+                if ((nowUtc - _lastWtsProbeUtc).TotalSeconds < 2.5)
+                {
+                    return new List<string>(_cachedWtsRemoteClientIps);
+                }
+            }
+
+            List<string> discovered = new List<string>();
+            IntPtr pSessions = IntPtr.Zero;
+            int sessionCount = 0;
+            try
+            {
+                if (WTSEnumerateSessions(IntPtr.Zero, 0, 1, out pSessions, out sessionCount) && pSessions != IntPtr.Zero)
+                {
+                    int rowSize = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+                    for (int i = 0; i < sessionCount; i++)
+                    {
+                        IntPtr itemPtr = IntPtr.Add(pSessions, i * rowSize);
+                        WTS_SESSION_INFO si = (WTS_SESSION_INFO)Marshal.PtrToStructure(itemPtr, typeof(WTS_SESSION_INFO));
+                        // 0 = WTSActive, 1 = WTSConnected
+                        if (si.State != 0 && si.State != 1) continue;
+
+                        IntPtr addrBuf = IntPtr.Zero;
+                        uint bytesRet = 0;
+                        try
+                        {
+                            // WTSClientAddress = 14
+                            if (WTSQuerySessionInformation(IntPtr.Zero, si.SessionId, 14, out addrBuf, out bytesRet) &&
+                                addrBuf != IntPtr.Zero && bytesRet >= Marshal.SizeOf(typeof(WTS_CLIENT_ADDRESS)))
+                            {
+                                WTS_CLIENT_ADDRESS ca = (WTS_CLIENT_ADDRESS)Marshal.PtrToStructure(addrBuf, typeof(WTS_CLIENT_ADDRESS));
+                                if (ca.AddressFamily == AF_INET && ca.Address != null && ca.Address.Length >= 6)
+                                {
+                                    // Per MSDN WTS_CLIENT_ADDRESS spec, IPv4 bytes are at offset 2..5
+                                    byte[] v4Bytes = new byte[] { ca.Address[2], ca.Address[3], ca.Address[4], ca.Address[5] };
+                                    if (v4Bytes[0] != 0 || v4Bytes[1] != 0 || v4Bytes[2] != 0 || v4Bytes[3] != 0)
+                                    {
+                                        IPAddress clientV4 = new IPAddress(v4Bytes);
+                                        if (!IPAddress.IsLoopback(clientV4))
+                                        {
+                                            string s4 = clientV4.ToString();
+                                            if (!discovered.Contains(s4)) discovered.Add(s4);
+                                        }
+                                    }
+                                }
+                                else if (ca.AddressFamily == AF_INET6 && ca.Address != null && ca.Address.Length >= 18)
+                                {
+                                    byte[] v6Bytes = new byte[16];
+                                    Array.Copy(ca.Address, 2, v6Bytes, 0, 16);
+                                    IPAddress clientV6 = GeoIpDatabase.UnwrapIpv4Mapped(new IPAddress(v6Bytes));
+                                    if (!IPAddress.IsLoopback(clientV6) && !clientV6.Equals(IPAddress.IPv6Any) && !clientV6.Equals(IPAddress.Any))
+                                    {
+                                        string s6 = clientV6.ToString();
+                                        if (!discovered.Contains(s6)) discovered.Add(s6);
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (addrBuf != IntPtr.Zero) WTSFreeMemory(addrBuf);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (pSessions != IntPtr.Zero) WTSFreeMemory(pSessions);
+            }
+
+            lock (_stateLock)
+            {
+                _lastWtsProbeUtc = nowUtc;
+                _cachedWtsRemoteClientIps = new List<string>(discovered);
+            }
+            return discovered;
+        }
+
+        private void CollectActiveUdpEndpoints(List<ConnectionRecord> sink, SecurityPolicyConfig policy, DateTime nowUtc)
+        {
+            // Collect bound local UDP/3389 (RDP Shortpath) owning PID + local IP across UDPv4 and UDPv6
+            int rdpUdpPid = 0;
+            string rdpLocalIp = "";
+
+            int len4 = 0;
+            GetExtendedUdpTable(IntPtr.Zero, ref len4, false, AF_INET, UDP_TABLE_OWNER_PID, 0);
+            if (len4 > 0)
+            {
+                IntPtr buf4 = Marshal.AllocHGlobal(len4);
+                try
+                {
+                    if (GetExtendedUdpTable(buf4, ref len4, false, AF_INET, UDP_TABLE_OWNER_PID, 0) == 0)
+                    {
+                        int count = Marshal.ReadInt32(buf4);
+                        IntPtr ptr = IntPtr.Add(buf4, 4);
+                        int rowSize = Marshal.SizeOf(typeof(MIB_UDPROW_OWNER_PID));
+                        for (int i = 0; i < count; i++)
+                        {
+                            MIB_UDPROW_OWNER_PID r = (MIB_UDPROW_OWNER_PID)Marshal.PtrToStructure(ptr, typeof(MIB_UDPROW_OWNER_PID));
+                            ptr = IntPtr.Add(ptr, rowSize);
+                            int lport = NetworkPortToHost(r.localPort);
+                            if (lport == 3389 && rdpUdpPid == 0)
+                            {
+                                rdpUdpPid = (int)r.owningPid;
+                                IPAddress lip = new IPAddress(BitConverter.GetBytes(r.localAddr));
+                                if (!lip.Equals(IPAddress.Any) && !IPAddress.IsLoopback(lip))
+                                {
+                                    rdpLocalIp = lip.ToString();
+                                }
+                            }
+                        }
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf4); }
+            }
+
+            int len6 = 0;
+            GetExtendedUdpTable(IntPtr.Zero, ref len6, false, AF_INET6, UDP_TABLE_OWNER_PID, 0);
+            if (len6 > 0)
+            {
+                IntPtr buf6 = Marshal.AllocHGlobal(len6);
+                try
+                {
+                    if (GetExtendedUdpTable(buf6, ref len6, false, AF_INET6, UDP_TABLE_OWNER_PID, 0) == 0)
+                    {
+                        int count = Marshal.ReadInt32(buf6);
+                        IntPtr ptr = IntPtr.Add(buf6, 4);
+                        int rowSize = Marshal.SizeOf(typeof(MIB_UDP6ROW_OWNER_PID));
+                        for (int i = 0; i < count; i++)
+                        {
+                            MIB_UDP6ROW_OWNER_PID r = (MIB_UDP6ROW_OWNER_PID)Marshal.PtrToStructure(ptr, typeof(MIB_UDP6ROW_OWNER_PID));
+                            ptr = IntPtr.Add(ptr, rowSize);
+                            int lport = NetworkPortToHost(r.localPort);
+                            if (lport == 3389 && rdpUdpPid == 0)
+                            {
+                                rdpUdpPid = (int)r.owningPid;
+                                if (r.localAddr != null && r.localAddr.Length == 16)
+                                {
+                                    IPAddress lip6 = GeoIpDatabase.UnwrapIpv4Mapped(new IPAddress(r.localAddr));
+                                    if (!lip6.Equals(IPAddress.IPv6Any) && !lip6.Equals(IPAddress.Any) && !IPAddress.IsLoopback(lip6))
+                                    {
+                                        rdpLocalIp = lip6.ToString();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf6); }
+            }
+
+            if (rdpUdpPid <= 0) return;
+
+            // Correlate bound UDP/3389 Shortpath listener with active remote RDP peers (WTS active remote clients + live TCP/3389 peers)
+            HashSet<string> activeRdpPeers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<string> wtsClients = GetActiveWtsRemoteClientIps(nowUtc);
+            for (int i = 0; i < wtsClients.Count; i++) activeRdpPeers.Add(wtsClients[i]);
+
+            string tcp3389LocalIp = "";
+            for (int i = 0; i < sink.Count; i++)
+            {
+                ConnectionRecord c = sink[i];
+                if (c != null && string.Equals(c.Direction, "IN", StringComparison.OrdinalIgnoreCase) &&
+                    c.LocalEndpoint != null && c.LocalEndpoint.EndsWith(":3389", StringComparison.Ordinal))
+                {
+                    if (!string.IsNullOrEmpty(c.RemoteIp)) activeRdpPeers.Add(c.RemoteIp);
+                    if (string.IsNullOrEmpty(tcp3389LocalIp)) tcp3389LocalIp = ExtractIpFromEndpoint(c.LocalEndpoint);
+                }
+            }
+
+            if (activeRdpPeers.Count == 0) return;
+
+            string effectiveLocalIp = !string.IsNullOrEmpty(rdpLocalIp)
+                ? rdpLocalIp
+                : (!string.IsNullOrEmpty(tcp3389LocalIp) ? tcp3389LocalIp : (_netInspector.GetLatestSummary().ActiveInterfaceIp ?? "0.0.0.0"));
+            if (string.IsNullOrEmpty(effectiveLocalIp)) effectiveLocalIp = "0.0.0.0";
+            string localEp = FormatEndpoint(effectiveLocalIp, "3389");
+
+            foreach (string peerStr in activeRdpPeers)
+            {
+                IPAddress peerIp;
+                if (!IPAddress.TryParse(peerStr, out peerIp)) continue;
+                peerIp = GeoIpDatabase.UnwrapIpv4Mapped(peerIp);
+                if (IPAddress.IsLoopback(peerIp)) continue;
+                string proto = peerIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? "UDP6" : "UDP";
+                EvaluateAndRecordSocket(proto, effectiveLocalIp, localEp, peerIp, 3389, 3389, true, rdpUdpPid, "SHORTPATH", sink, policy, nowUtc);
             }
         }
 
@@ -466,6 +941,7 @@ namespace WinSecurePC.Core
             string localEp,
             IPAddress remoteIpObj,
             int remotePort,
+            int localPort,
             bool isInbound,
             int pid,
             string stateLabel,
@@ -473,11 +949,15 @@ namespace WinSecurePC.Core
             SecurityPolicyConfig policy,
             DateTime nowUtc)
         {
+            remoteIpObj = GeoIpDatabase.UnwrapIpv4Mapped(remoteIpObj);
+            if (IPAddress.IsLoopback(remoteIpObj)) return;
+
             string remoteIp = remoteIpObj.ToString();
             string remoteEp = FormatEndpoint(remoteIp, remotePort.ToString());
             string direction = isInbound ? "IN" : "OUT";
             string srcEp = isInbound ? remoteEp : localEp;
             string dstEp = isInbound ? localEp : remoteEp;
+            int servicePort = isInbound ? localPort : remotePort;
             AdapterEndpointMeta nicMeta = _netInspector.ResolveLocalIp(localIpOnly);
 
             GeoLookupResult geo = _geoDb.Lookup(remoteIpObj);
@@ -495,13 +975,14 @@ namespace WinSecurePC.Core
             bool shouldBlock = explicitlyBlocked || geoBlocked || matchedTld != null;
             bool monitorOnly = policy.IsMonitorOnlyActive(nowUtc);
 
-            // Verify domain X.509 certificate asynchronously via OpenSSL / Schannel AND discover peer CN/SAN domains!
-            TlsCertInspectionReport tlsRes = _tlsVerifier.GetOrSchedule(
+            // Verify domain X.509 certificate asynchronously via OpenSSL / Schannel AND discover peer CN/SAN domains (TCP only!)
+            bool isUdpProto = proto.StartsWith("UDP", StringComparison.OrdinalIgnoreCase);
+            TlsCertInspectionReport tlsRes = isUdpProto ? null : _tlsVerifier.GetOrSchedule(
                 domain,
                 proc.Name,
                 geo.ProviderOrg,
                 remoteIp,
-                remotePort,
+                servicePort,
                 shouldBlock || geo.IsLocalOrPrivate,
                 policy,
                 _dnsResolver.RecordLearnedDomain);
@@ -514,7 +995,7 @@ namespace WinSecurePC.Core
             }
 
             // Build clean non-empty Domain + OpenSSL status label for the Domain column
-            bool tlsCapable = TlsCertificateVerifier.IsTlsPort(remotePort) && !shouldBlock && !geo.IsLocalOrPrivate;
+            bool tlsCapable = !isUdpProto && TlsCertificateVerifier.IsTlsPort(servicePort) && !shouldBlock && !geo.IsLocalOrPrivate;
             string effectiveHost = !string.IsNullOrEmpty(domain)
                 ? domain
                 : (geo.IsLocalOrPrivate ? "local-lan.internal" : BuildProviderFallbackHost(geo.ProviderOrg, remoteIp));
@@ -561,6 +1042,11 @@ namespace WinSecurePC.Core
             }
             DateTime firstLocal = firstSeenUtc.ToLocalTime();
 
+            bool isIgnoredRow = policy.IsIgnored(pid, proc.DisplayName, remoteIp, servicePort, effectiveHost);
+            string zoneLabel = geo.IsLocalOrPrivate && !string.IsNullOrEmpty(nicMeta.AdapterCategory) && nicMeta.AdapterCategory != "LAN"
+                ? nicMeta.AdapterCategory
+                : CountryCatalog.GroupShortLabel(geo.Group);
+
             ConnectionRecord rec = new ConnectionRecord
             {
                 Key = sessionKey,
@@ -569,21 +1055,21 @@ namespace WinSecurePC.Core
                 DateTimeLocal = firstLocal.ToString("yyyy-MM-dd HH:mm:ss"),
                 Direction = direction,
                 Protocol = proto,
-                ServiceLabel = CountryCatalog.FormatServiceName(proto, remotePort),
+                ServiceLabel = CountryCatalog.FormatServiceName(proto, servicePort),
                 LocalEndpoint = localEp,
                 SourceEndpoint = srcEp,
                 DestinationEndpoint = dstEp,
                 RemoteIp = remoteIp,
-                RemotePort = remotePort,
+                RemotePort = servicePort,
                 Domain = effectiveHost,
                 DomainDisplay = domainColDisplay,
-                CanViewCert = TlsCertificateVerifier.IsTlsPort(remotePort) && !shouldBlock && !geo.IsLocalOrPrivate,
+                CanViewCert = !isUdpProto && TlsCertificateVerifier.IsTlsPort(servicePort) && !shouldBlock && !geo.IsLocalOrPrivate,
                 CertStatus = certShortStatus,
                 TlsCertBadge = certBadge,
                 TlsCertDetail = tlsRes != null && !string.IsNullOrEmpty(tlsRes.VerifyStatusLine) ? (certBadge + " — " + tlsRes.VerifyStatusLine) : certBadge,
                 CountryCode = geo.CountryCode,
                 CountryName = geo.CountryName,
-                RegionBadge = CountryCatalog.GroupShortLabel(geo.Group),
+                RegionBadge = zoneLabel,
                 ProviderOrg = geo.ProviderOrg,
                 ProcessId = pid,
                 ProcessDisplay = proc.DisplayName,
@@ -591,8 +1077,10 @@ namespace WinSecurePC.Core
                 SignatureBadge = proc.SignatureBadge,
                 State = stateLabel,
                 InterfaceName = nicMeta.AdapterName,
+                AdapterCategory = nicMeta.AdapterCategory ?? "LAN",
                 FirewallProfile = nicMeta.FirewallProfile,
                 InterfaceTooltip = nicMeta.BuildTooltip(),
+                IsIgnoredNoise = isIgnoredRow,
                 Verdict = verdict,
                 Reason = reason,
                 ShowBlockButton = (verdict == "ALLOWED"),
@@ -663,20 +1151,33 @@ namespace WinSecurePC.Core
                 _recentBlockDedup[dedupKey] = nowUtc;
 
                 _seqCounter++;
-                _currentTickBlocked++;
                 bool isOut = string.Equals(direction, "OUT", StringComparison.OrdinalIgnoreCase);
-                if (isOut) _totalBlockedOutbound++;
-                else _totalBlockedInbound++;
+                string pDisp = proc != null ? proc.DisplayName : "System";
+                int pId = proc != null ? proc.Pid : 0;
+                IgnoreRuleEntry matchedIgnore;
+                bool isIgnoredEv = _policy.MatchesIgnoredRule(pId, pDisp, remoteIp, remotePort, domain, out matchedIgnore);
+                if (matchedIgnore != null) matchedIgnore.SuppressedCount++;
 
-                if (isDomainBlock) _blockedDomains++;
-                switch (geo.Group)
+                if (!isIgnoredEv)
                 {
-                    case RegionGroup.China: _blockedChina++; break;
-                    case RegionGroup.Russia: _blockedRussia++; break;
-                    case RegionGroup.Iran: _blockedIran++; break;
-                    case RegionGroup.MiddleEast: _blockedMiddleEast++; break;
-                    case RegionGroup.AsiaPacific: _blockedAsiaPacific++; break;
+                    _currentTickBlocked++;
+                    if (isOut) _totalBlockedOutbound++;
+                    else _totalBlockedInbound++;
+
+                    if (isDomainBlock) _blockedDomains++;
+                    switch (geo.Group)
+                    {
+                        case RegionGroup.China: _blockedChina++; break;
+                        case RegionGroup.Russia: _blockedRussia++; break;
+                        case RegionGroup.Iran: _blockedIran++; break;
+                        case RegionGroup.MiddleEast: _blockedMiddleEast++; break;
+                        case RegionGroup.AsiaPacific: _blockedAsiaPacific++; break;
+                    }
                 }
+
+                string evZone = geo.IsLocalOrPrivate && !string.IsNullOrEmpty(evNicMeta.AdapterCategory) && evNicMeta.AdapterCategory != "LAN"
+                    ? evNicMeta.AdapterCategory
+                    : CountryCatalog.GroupShortLabel(geo.Group);
 
                 ev = new FirewallEventRecord
                 {
@@ -694,14 +1195,16 @@ namespace WinSecurePC.Core
                     TlsCertBadge = "Blocked (Skipped)",
                     CountryCode = geo.CountryCode,
                     CountryName = geo.CountryName,
-                    RegionBadge = CountryCatalog.GroupShortLabel(geo.Group),
-                    ProcessId = proc != null ? proc.Pid : 0,
-                    ProcessDisplay = proc != null ? proc.DisplayName : "System",
+                    RegionBadge = evZone,
+                    ProcessId = pId,
+                    ProcessDisplay = pDisp,
                     ProcessPath = proc != null ? proc.FullPath : "",
                     SignatureBadge = proc != null ? proc.SignatureBadge : "System",
                     InterfaceName = evNicMeta.AdapterName,
+                    AdapterCategory = evNicMeta.AdapterCategory ?? "LAN",
                     FirewallProfile = evNicMeta.FirewallProfile,
                     InterfaceTooltip = evNicMeta.BuildTooltip(),
+                    IsIgnoredNoise = isIgnoredEv,
                     Action = actionLabel,
                     Reason = reason,
                     IsOutboundBlock = isOut,
@@ -759,6 +1262,12 @@ namespace WinSecurePC.Core
         {
             DateTime nowUtc = DateTime.UtcNow;
             LiveNetworkSummary net = _netInspector.GetLatestSummary();
+            List<ConnectionRecord> allConnsForLan;
+            lock (_stateLock)
+            {
+                allConnsForLan = new List<ConnectionRecord>(_latestConnections);
+            }
+            List<LanPeerRecord> lanPeers = _netInspector.GetActiveLanAndContainerPeers(allConnsForLan);
 
             lock (_stateLock)
             {
@@ -767,13 +1276,33 @@ namespace WinSecurePC.Core
                     ? "MONITOR-ONLY"
                     : (_wfp.IsKernelActive ? "ENFORCING" : "TRACKING");
 
+                DateTime? lastAckUtc = _policy.GetLastAckUtc();
+                List<ConnectionRecord> visibleActive = new List<ConnectionRecord>(_latestConnections.Count);
+                List<ConnectionRecord> ignoredActive = new List<ConnectionRecord>();
                 int allowedActive = 0;
+
                 for (int i = 0; i < _latestConnections.Count; i++)
                 {
-                    if (_latestConnections[i].Verdict == "ALLOWED") allowedActive++;
+                    ConnectionRecord c = _latestConnections[i];
+                    if (c == null) continue;
+                    bool ignoredNow = _policy.IsIgnored(c.ProcessId, c.ProcessDisplay, c.RemoteIp, c.RemotePort, c.Domain);
+                    c.IsIgnoredNoise = ignoredNow;
+                    if (ignoredNow)
+                    {
+                        ignoredActive.Add(c);
+                    }
+                    else
+                    {
+                        visibleActive.Add(c);
+                        if (c.Verdict == "ALLOWED") allowedActive++;
+                    }
                 }
 
                 List<FirewallEventRecord> blockedSnap = new List<FirewallEventRecord>(_recentBlocked.Count);
+                List<FirewallEventRecord> ignoredBlockedSnap = new List<FirewallEventRecord>();
+                int unackedOut = 0;
+                int unackedIn = 0;
+
                 foreach (FirewallEventRecord rawEv in _recentBlocked)
                 {
                     if (string.IsNullOrEmpty(rawEv.FirewallProfile))
@@ -790,7 +1319,35 @@ namespace WinSecurePC.Core
                     rawEv.Action = evAllowedNow ? "ALLOWED" : (rawEv.Action == "ALLOWED" ? "BLOCKED" : rawEv.Action);
                     rawEv.ShowBlockButton = evAllowedNow;
                     rawEv.ShowAllowButton = !evAllowedNow;
-                    blockedSnap.Add(rawEv);
+
+                    bool isAcked = false;
+                    if (lastAckUtc.HasValue && !string.IsNullOrEmpty(rawEv.TimestampUtcIso))
+                    {
+                        DateTime evUtc;
+                        if (DateTime.TryParse(rawEv.TimestampUtcIso, null, System.Globalization.DateTimeStyles.RoundtripKind, out evUtc))
+                        {
+                            isAcked = evUtc.ToUniversalTime() <= lastAckUtc.Value;
+                        }
+                    }
+                    rawEv.IsAcked = isAcked;
+
+                    bool evIgnored = _policy.IsIgnored(rawEv.ProcessId, rawEv.ProcessDisplay, rawEv.RemoteIp, rawEv.RemotePort, rawEv.Domain);
+                    rawEv.IsIgnoredNoise = evIgnored;
+                    if (evIgnored)
+                    {
+                        ignoredBlockedSnap.Add(rawEv);
+                    }
+                    else
+                    {
+                        blockedSnap.Add(rawEv);
+                        if (!isAcked)
+                        {
+                            if (rawEv.IsOutboundBlock || string.Equals(rawEv.Direction, "OUT", StringComparison.OrdinalIgnoreCase))
+                                unackedOut++;
+                            else
+                                unackedIn++;
+                        }
+                    }
                 }
 
                 TelemetrySnapshot snap = new TelemetrySnapshot
@@ -823,6 +1380,11 @@ namespace WinSecurePC.Core
                     TotalTrackedSession = _totalTrackedSession,
                     TotalBlockedInbound = _totalBlockedInbound,
                     TotalBlockedOutbound = _totalBlockedOutbound,
+                    UnackedBlockedInbound = unackedIn,
+                    UnackedBlockedOutbound = unackedOut,
+                    IgnoredActiveConnectionsCount = ignoredActive.Count,
+                    IgnoredBlockedEventsCount = ignoredBlockedSnap.Count,
+                    LastAckUtcIso = _policy.LastAckUtcIso,
                     BlockedChina = _blockedChina,
                     BlockedRussia = _blockedRussia,
                     BlockedIran = _blockedIran,
@@ -831,12 +1393,100 @@ namespace WinSecurePC.Core
                     BlockedDomains = _blockedDomains,
                     AllowedSparkline = (int[])_allowedSparkline.Clone(),
                     BlockedSparkline = (int[])_blockedSparkline.Clone(),
-                    ActiveConnections = new List<ConnectionRecord>(_latestConnections),
+                    ActiveConnections = visibleActive,
+                    IgnoredConnections = ignoredActive,
                     RecentBlockedEvents = blockedSnap,
-                    Policy = ClonePolicy(_policy)
+                    IgnoredBlockedEvents = ignoredBlockedSnap,
+                    ActiveLanPeers = lanPeers,
+                    Policy = ClonePolicy(_policy),
+                    PqcStatus = _pqcVault.GetStatus(),
+                    AboutMeta = BuildAboutSystemMetaUnlocked(_wfp.IsKernelActive, _wfp.Ipv4RangesInstalled + _wfp.Ipv6RangesInstalled)
                 };
                 return snap;
             }
+        }
+
+        private AboutSystemMetaInfo BuildAboutSystemMetaUnlocked(bool wfpActive, int totalWfpRanges)
+        {
+            string logsSize;
+            string logsDetail;
+            _logStore.GetCompactStorageStats(out logsSize, out logsDetail);
+
+            DateTime installLocal = DateTime.Now;
+            try
+            {
+                string dekPath = Path.Combine(_dataDir, "keys", "vault-dek.pqc.json");
+                if (File.Exists(_policyPath))
+                {
+                    DateTime polCreated = File.GetCreationTime(_policyPath);
+                    if (polCreated.Year >= 2020) installLocal = polCreated;
+                }
+                else if (File.Exists(dekPath))
+                {
+                    DateTime dekCreated = File.GetCreationTime(dekPath);
+                    if (dekCreated.Year >= 2020) installLocal = dekCreated;
+                }
+            }
+            catch { }
+
+            DateTime updateLocal = DateTime.Now;
+            try
+            {
+                string asmPath = typeof(ConnectionTrackerEngine).Assembly.Location;
+                if (!string.IsNullOrEmpty(asmPath) && File.Exists(asmPath))
+                {
+                    updateLocal = File.GetLastWriteTime(asmPath);
+                }
+            }
+            catch { }
+
+            EnsureCachedHostOsStrings();
+            string buildLine = string.Format("{0} · {1}",
+                _cachedHostBuildBase,
+                wfpActive ? ("WFP Active (" + totalWfpRanges.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) + " spans)") : "Monitor Mode");
+
+            return new AboutSystemMetaInfo
+            {
+                LogsSizeFormatted = logsSize,
+                LogsDetailText = logsDetail,
+                InstallDateShort = installLocal.ToString("MMM dd, yyyy", System.Globalization.CultureInfo.InvariantCulture),
+                InstallDateDetail = installLocal.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + " Local",
+                LastUpdateShort = updateLocal.ToString("MMM dd, yyyy", System.Globalization.CultureInfo.InvariantCulture),
+                LastUpdateDetail = string.Format("v{0} · {1}", AppConstants.Version, updateLocal.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)),
+                HostOsDisplay = _cachedHostOsDisplay,
+                HostBuildDetail = buildLine
+            };
+        }
+
+        private static void EnsureCachedHostOsStrings()
+        {
+            if (!string.IsNullOrEmpty(_cachedHostOsDisplay) && !string.IsNullOrEmpty(_cachedHostBuildBase)) return;
+            string prod = "Windows (x64)";
+            string buildNum = Environment.OSVersion.Version.Build.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            try
+            {
+                using (Microsoft.Win32.RegistryKey rk = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    if (rk != null)
+                    {
+                        string regProd = Convert.ToString(rk.GetValue("ProductName")) ?? "";
+                        string regBuild = Convert.ToString(rk.GetValue("CurrentBuildNumber")) ?? "";
+                        if (!string.IsNullOrEmpty(regBuild)) buildNum = regBuild.Trim();
+                        int parsedBuild;
+                        if (int.TryParse(buildNum, out parsedBuild) && parsedBuild >= 22000 && regProd.IndexOf("Windows 10", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            regProd = "Windows 11" + regProd.Substring("Windows 10".Length);
+                        }
+                        if (!string.IsNullOrEmpty(regProd))
+                        {
+                            prod = regProd.Trim() + (Environment.Is64BitOperatingSystem ? " (x64)" : " (x86)");
+                        }
+                    }
+                }
+            }
+            catch { }
+            _cachedHostOsDisplay = prod;
+            _cachedHostBuildBase = "Build " + buildNum;
         }
 
         public void UpdatePolicy(Action<SecurityPolicyConfig> mutator)
@@ -852,6 +1502,7 @@ namespace WinSecurePC.Core
                 ReevaluateCachedConnectionsLocked(nowUtc);
                 updated = ClonePolicy(_policy);
             }
+            QueueCoalescedPolicySeal("policy:update", true);
             _wfp.QueueApplyPolicy(_geoDb, updated);
             QueueBackgroundPoll();
         }
@@ -901,6 +1552,7 @@ namespace WinSecurePC.Core
             {
                 EnforcementEnabled = src.EnforcementEnabled,
                 MonitorOnlyUntilUtcIso = src.MonitorOnlyUntilUtcIso,
+                LastAckUtcIso = src.LastAckUtcIso,
                 BlockChina = src.BlockChina,
                 BlockRussia = src.BlockRussia,
                 BlockIran = src.BlockIran,
@@ -961,7 +1613,146 @@ namespace WinSecurePC.Core
                     });
                 }
             }
+            if (src.IgnoredRules != null)
+            {
+                for (int i = 0; i < src.IgnoredRules.Count; i++)
+                {
+                    IgnoreRuleEntry ir = src.IgnoredRules[i];
+                    if (ir == null) continue;
+                    dst.IgnoredRules.Add(new IgnoreRuleEntry
+                    {
+                        Id = ir.Id,
+                        Scope = ir.Scope,
+                        ProcessName = ir.ProcessName,
+                        TargetValue = ir.TargetValue,
+                        CreatedLocal = ir.CreatedLocal,
+                        Note = ir.Note,
+                        SuppressedCount = ir.SuppressedCount
+                    });
+                }
+            }
             return dst;
+        }
+
+        public void SetMockProtectedManagementPeerForTests(string remoteIp, bool active)
+        {
+            if (string.IsNullOrWhiteSpace(remoteIp)) return;
+            lock (_stateLock)
+            {
+                if (active) _mockProtectedManagementIps.Add(remoteIp.Trim());
+                else _mockProtectedManagementIps.Remove(remoteIp.Trim());
+            }
+        }
+
+        public List<string> GetActiveInboundManagementPeerIps()
+        {
+            HashSet<string> peers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<string> wts = GetActiveWtsRemoteClientIps(DateTime.UtcNow);
+            for (int i = 0; i < wts.Count; i++) peers.Add(wts[i]);
+
+            lock (_stateLock)
+            {
+                foreach (string m in _mockProtectedManagementIps) peers.Add(m);
+                for (int i = 0; i < _latestConnections.Count; i++)
+                {
+                    ConnectionRecord c = _latestConnections[i];
+                    if (c == null || string.IsNullOrEmpty(c.RemoteIp)) continue;
+                    if (!string.Equals(c.Direction, "IN", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.IsNullOrEmpty(c.LocalEndpoint) &&
+                        (c.LocalEndpoint.EndsWith(":3389", StringComparison.Ordinal) ||
+                         c.LocalEndpoint.EndsWith(":22", StringComparison.Ordinal)))
+                    {
+                        peers.Add(c.RemoteIp);
+                    }
+                }
+            }
+            return new List<string>(peers);
+        }
+
+        public bool CheckOperatorBlockAntiLockout(string kind, string normalizedValue, out string errorMessage)
+        {
+            List<string> hostAndGwIps = _netInspector.GetProtectedLocalAndGatewayIps();
+            List<string> mgmtPeerIps = GetActiveInboundManagementPeerIps();
+            return NetworkRuleMatcher.CheckAntiLockoutConflict(kind, normalizedValue, hostAndGwIps, mgmtPeerIps, out errorMessage);
+        }
+
+        public string AckUnreadAlerts()
+        {
+            string iso = DateTime.UtcNow.ToString("o");
+            lock (_stateLock)
+            {
+                _policy.LastAckUtcIso = iso;
+                _policy.Save(_policyPath);
+            }
+            QueueCoalescedPolicySeal("alerts:ack", false);
+            return iso;
+        }
+
+        public bool AddIgnoreNoiseRule(
+            int pid,
+            string processDisplay,
+            string remoteIp,
+            int remotePort,
+            string domain,
+            string requestedScope,
+            out string statusMessage)
+        {
+            IgnoreRuleEntry candidate = SecurityPolicyConfig.BuildIgnoreRuleForRow(pid, processDisplay, remoteIp, remotePort, domain, requestedScope);
+            if (candidate == null)
+            {
+                statusMessage = "Selected row has no target domain or IP endpoint to ignore.";
+                return false;
+            }
+
+            lock (_stateLock)
+            {
+                if (_policy.IgnoredRules == null) _policy.IgnoredRules = new List<IgnoreRuleEntry>();
+                for (int i = 0; i < _policy.IgnoredRules.Count; i++)
+                {
+                    IgnoreRuleEntry ex = _policy.IgnoredRules[i];
+                    if (ex != null &&
+                        string.Equals(ex.Scope, candidate.Scope, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(ex.ProcessName ?? "*", candidate.ProcessName ?? "*", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(ex.TargetValue, candidate.TargetValue, StringComparison.OrdinalIgnoreCase))
+                    {
+                        statusMessage = string.Format("Already ignoring {0} ({1}). Kernel WFP & disk audit logging remain active.", candidate.TargetValue, candidate.Scope);
+                        return true;
+                    }
+                }
+                _policy.IgnoredRules.Add(candidate);
+                _policy.Save(_policyPath);
+            }
+            QueueCoalescedPolicySeal("policy:add-ignore", false);
+
+            statusMessage = string.Format("Ignored UI noise [{0}]: {1}{2} (Kernel WFP & disk audit logs remain 100% active).",
+                candidate.Scope,
+                candidate.ProcessName != "*" ? (candidate.ProcessName + " -> ") : "",
+                candidate.TargetValue);
+            return true;
+        }
+
+        public bool RemoveIgnoreNoiseRule(string id, out string statusMessage)
+        {
+            int removed = 0;
+            lock (_stateLock)
+            {
+                if (_policy.IgnoredRules != null)
+                {
+                    removed = _policy.IgnoredRules.RemoveAll(delegate(IgnoreRuleEntry x)
+                    {
+                        return x != null && (x.Id == id || string.Equals(x.TargetValue, id, StringComparison.OrdinalIgnoreCase));
+                    });
+                    if (removed > 0) _policy.Save(_policyPath);
+                }
+            }
+            if (removed > 0)
+            {
+                QueueCoalescedPolicySeal("policy:remove-ignore", false);
+            }
+            statusMessage = removed > 0
+                ? "Restored ignored rule to Live / Blocked views."
+                : "Ignore rule not found.";
+            return removed > 0;
         }
 
         private static void ShiftSparkline(int[] arr, int newest)
@@ -1041,12 +1832,27 @@ namespace WinSecurePC.Core
             }
 
             IPAddress parsedIp;
-            if (!IPAddress.TryParse(cleanIp, out parsedIp) || IPAddress.IsLoopback(parsedIp))
+            if (!IPAddress.TryParse(cleanIp, out parsedIp))
+            {
+                statusMessage = "Cannot modify firewall rule for invalid or loopback address: " + cleanIp;
+                return false;
+            }
+            parsedIp = GeoIpDatabase.UnwrapIpv4Mapped(parsedIp);
+            if (IPAddress.IsLoopback(parsedIp))
             {
                 statusMessage = "Cannot modify firewall rule for invalid or loopback address: " + cleanIp;
                 return false;
             }
             cleanIp = parsedIp.ToString();
+            if (blockConnection)
+            {
+                string lockoutErr;
+                if (CheckOperatorBlockAntiLockout("Ip", cleanIp, out lockoutErr))
+                {
+                    statusMessage = lockoutErr;
+                    return false;
+                }
+            }
             string cleanDomain = (domain ?? "").Trim();
             if (cleanDomain == "—" || cleanDomain.Contains("[") || cleanDomain == "local-lan.internal")
                 cleanDomain = "";
@@ -1115,6 +1921,7 @@ namespace WinSecurePC.Core
                 updated = ClonePolicy(_policy);
             }
 
+            QueueCoalescedPolicySeal(blockConnection ? "firewall:block-ip" : "firewall:allow-ip", true);
             // 1. Queue kernel WFP dynamic sublayer update asynchronously (never blocks caller!)
             _wfp.QueueApplyPolicy(_geoDb, updated);
 
@@ -1168,6 +1975,13 @@ namespace WinSecurePC.Core
                 return false;
             }
 
+            string lockoutErr;
+            if (CheckOperatorBlockAntiLockout(kind, cleanVal, out lockoutErr))
+            {
+                statusMessage = lockoutErr;
+                return false;
+            }
+
             string expIso = minutes > 0 ? DateTime.UtcNow.AddMinutes(minutes).ToString("o") : null;
             SecurityPolicyConfig updated;
             lock (_stateLock)
@@ -1196,6 +2010,7 @@ namespace WinSecurePC.Core
                 updated = ClonePolicy(_policy);
             }
 
+            QueueCoalescedPolicySeal("firewall:quick-block:" + kind, true);
             _wfp.QueueApplyPolicy(_geoDb, updated);
 
             if (string.Equals(kind, "Domain", StringComparison.OrdinalIgnoreCase))
@@ -1318,6 +2133,7 @@ namespace WinSecurePC.Core
                 updated = ClonePolicy(_policy);
             }
 
+            QueueCoalescedPolicySeal("firewall:pause-15m", false);
             _wfp.QueueApplyPolicy(_geoDb, updated);
             if (!string.IsNullOrEmpty(cleanIp))
             {
@@ -1339,6 +2155,7 @@ namespace WinSecurePC.Core
                 _seenSessions.Clear();
             }
             _logStore.ClearAllLogs();
+            _pqcVault.RecordAuditCheckpoint("admin:clear-logs", "Operator cleared connection & blocked event logs", true);
         }
 
         public List<ConnectionRecord> SearchConnections(string processFilter, DateTime? startLocal, DateTime? endLocal, string verdictFilter, int maxResults)
@@ -1365,17 +2182,71 @@ namespace WinSecurePC.Core
             return _logStore.SearchConnectionHistory(liveSnap, polSnap, criteria);
         }
 
+        private List<ConnectionRecord> GetLiveConnectionsCopy()
+        {
+            lock (_stateLock)
+            {
+                return new List<ConnectionRecord>(_latestConnections);
+            }
+        }
+
+        public AccessTopologyReport GetAccessTopology(string windowPreset, string startLocal, string endLocal, bool forceSyncNow)
+        {
+            if (forceSyncNow && _accessEngine != null)
+            {
+                try { _accessEngine.RunIncrementalEventLogIngestOnce(); } catch { }
+            }
+            return _accessEngine.QueryTopology(windowPreset, startLocal, endLocal);
+        }
+
+        public SoftwareLogsOverviewReport GetSoftwareLogsOverview(string streamFileName, int maxLines)
+        {
+            return _logStore.GetSoftwareLogsReport(streamFileName, maxLines);
+        }
+
+        public SoftwareLogsOverviewReport SaveSoftwareLogPolicy(SoftwareLogPolicyConfig nextPolicy, string selectedStreamFile)
+        {
+            _logStore.UpdateLogPolicy(nextPolicy);
+            try
+            {
+                string logPolPath = Path.Combine(_dataDir, "log-policy.json");
+                if (File.Exists(logPolPath))
+                {
+                    _pqcVault.SealArtifactAndRecordCheckpoint("log-policy.json", File.ReadAllText(logPolPath), "admin:save-log-policy", true);
+                }
+            }
+            catch { }
+            return _logStore.GetSoftwareLogsReport(selectedStreamFile, 300);
+        }
+
+        public SoftwareLogsOverviewReport RotateSoftwareLogsNow(string selectedStreamFile, out string summaryMessage)
+        {
+            summaryMessage = _logStore.RotateAndPruneNow(true);
+            _pqcVault.RecordAuditCheckpoint("admin:rotate-logs", summaryMessage, false);
+            return _logStore.GetSoftwareLogsReport(selectedStreamFile, 300);
+        }
+
         public void Dispose()
         {
+            _disposing = true;
             if (_pollTimer != null)
             {
                 _pollTimer.Dispose();
                 _pollTimer = null;
             }
+            try { FlushPendingPolicySeals(); } catch { }
             if (_wfpDropWatcher != null)
             {
                 try { _wfpDropWatcher.Enabled = false; _wfpDropWatcher.Dispose(); } catch { }
                 _wfpDropWatcher = null;
+            }
+            if (_accessEngine != null)
+            {
+                _accessEngine.Dispose();
+            }
+            if (_logStore != null)
+            {
+                _logStore.Dispose();
             }
             _tlsVerifier.Dispose();
             _wfp.Dispose();

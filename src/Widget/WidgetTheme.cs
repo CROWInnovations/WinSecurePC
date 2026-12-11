@@ -100,7 +100,7 @@ namespace WinSecurePC.Widget
                 BorderBrush = borderBrush ?? BrushBorder,
                 BorderThickness = new Thickness(1),
                 Padding = padding,
-                MinHeight = 26,
+                MinHeight = 23,
                 VerticalAlignment = VerticalAlignment.Center
             };
 
@@ -109,13 +109,13 @@ namespace WinSecurePC.Widget
             borderFactory.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
             borderFactory.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
             borderFactory.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
-            borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
             borderFactory.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
 
             FrameworkElementFactory textFactory = new FrameworkElementFactory(typeof(TextBlock));
             textFactory.SetValue(TextBlock.TextProperty, label);
             textFactory.SetValue(TextBlock.FontFamilyProperty, FontUi);
-            textFactory.SetValue(TextBlock.FontSizeProperty, 11.5);
+            textFactory.SetValue(TextBlock.FontSizeProperty, 11.1);
             textFactory.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
             textFactory.SetValue(TextBlock.ForegroundProperty, new TemplateBindingExtension(Control.ForegroundProperty));
             textFactory.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Center);
@@ -149,7 +149,7 @@ namespace WinSecurePC.Widget
                 BorderBrush = borderBrush ?? BrushBorder,
                 BorderThickness = new Thickness(1, 1, 1, 0),
                 Padding = padding,
-                MinHeight = 29,
+                MinHeight = 26,
                 VerticalAlignment = VerticalAlignment.Bottom
             };
 
@@ -158,13 +158,13 @@ namespace WinSecurePC.Widget
             borderFactory.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
             borderFactory.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
             borderFactory.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
-            borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(7, 7, 0, 0));
+            borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(5, 5, 0, 0));
             borderFactory.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
 
             FrameworkElementFactory textFactory = new FrameworkElementFactory(typeof(TextBlock));
             textFactory.SetValue(TextBlock.TextProperty, label);
             textFactory.SetValue(TextBlock.FontFamilyProperty, FontUi);
-            textFactory.SetValue(TextBlock.FontSizeProperty, 11.5);
+            textFactory.SetValue(TextBlock.FontSizeProperty, 11.2);
             textFactory.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
             textFactory.SetValue(TextBlock.ForegroundProperty, new TemplateBindingExtension(Control.ForegroundProperty));
             textFactory.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Center);
@@ -434,9 +434,9 @@ namespace WinSecurePC.Widget
             grid.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
             grid.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             grid.RowHeaderWidth = 0;
-            grid.MinRowHeight = 28;
+            grid.MinRowHeight = 25;
             grid.FontFamily = FontUi;
-            grid.FontSize = 12;
+            grid.FontSize = 11.4;
             VirtualizingPanel.SetIsVirtualizing(grid, true);
             VirtualizingPanel.SetVirtualizationMode(grid, VirtualizationMode.Recycling);
 
@@ -470,11 +470,11 @@ namespace WinSecurePC.Widget
             headerStyle.Setters.Add(new Setter(Control.BackgroundProperty, BrushHeaderBg));
             headerStyle.Setters.Add(new Setter(Control.ForegroundProperty, BrushTextSecondary));
             headerStyle.Setters.Add(new Setter(Control.FontWeightProperty, FontWeights.SemiBold));
-            headerStyle.Setters.Add(new Setter(Control.FontSizeProperty, 11.2));
-            headerStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 5, 7, 5)));
+            headerStyle.Setters.Add(new Setter(Control.FontSizeProperty, 10.6));
+            headerStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(7, 4, 6, 4)));
             headerStyle.Setters.Add(new Setter(Control.BorderBrushProperty, BrushBorder));
             headerStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0, 0, 1, 1)));
-            headerStyle.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 30.0));
+            headerStyle.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 26.0));
             headerStyle.Setters.Add(new Setter(FrameworkElement.CursorProperty, System.Windows.Input.Cursors.Hand));
 
             FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
@@ -624,6 +624,88 @@ namespace WinSecurePC.Widget
                 MaxWidth = double.PositiveInfinity,
                 ElementStyle = txtStyle
             };
+        }
+
+        public static ContextMenu MakeBlueTeamContextMenu()
+        {
+            ContextMenu cm = new ContextMenu
+            {
+                Background = BrushCardBg,
+                BorderBrush = BrushBorderBright,
+                BorderThickness = new Thickness(1.2),
+                Padding = new Thickness(3)
+            };
+
+            FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+            bd.SetValue(Border.BackgroundProperty, BrushHeaderBg);
+            bd.SetValue(Border.BorderBrushProperty, BrushBorderBright);
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1.2));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bd.SetValue(Border.PaddingProperty, new Thickness(3));
+
+            FrameworkElementFactory sp = new FrameworkElementFactory(typeof(StackPanel));
+            sp.SetValue(Panel.IsItemsHostProperty, true);
+            sp.SetValue(System.Windows.Input.KeyboardNavigation.DirectionalNavigationProperty, System.Windows.Input.KeyboardNavigationMode.Cycle);
+            bd.AppendChild(sp);
+
+            ControlTemplate tmpl = new ControlTemplate(typeof(ContextMenu));
+            tmpl.VisualTree = bd;
+            cm.Template = tmpl;
+            return cm;
+        }
+
+        public static Border MakeBlueTeamMenuSeparator()
+        {
+            return new Border
+            {
+                Height = 1,
+                Background = BrushBorder,
+                Margin = new Thickness(4, 3, 4, 3),
+                IsHitTestVisible = false
+            };
+        }
+
+        public static MenuItem MakeBlueTeamMenuItem(string text, Brush fg, bool enabled, RoutedEventHandler onClick)
+        {
+            MenuItem mi = new MenuItem
+            {
+                Header = text,
+                Foreground = fg ?? BrushTextPrimary,
+                IsEnabled = enabled,
+                Cursor = enabled ? System.Windows.Input.Cursors.Hand : System.Windows.Input.Cursors.Arrow
+            };
+            if (onClick != null)
+            {
+                mi.Click += onClick;
+            }
+
+            FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
+            bd.Name = "ItemBd";
+            bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(3.5));
+            bd.SetValue(Border.PaddingProperty, new Thickness(9, 4.5, 11, 4.5));
+
+            FrameworkElementFactory tb = new FrameworkElementFactory(typeof(TextBlock));
+            tb.SetValue(TextBlock.TextProperty, text);
+            tb.SetValue(TextBlock.FontFamilyProperty, FontUi);
+            tb.SetValue(TextBlock.FontSizeProperty, 11.2);
+            tb.SetValue(TextBlock.FontWeightProperty, enabled ? FontWeights.SemiBold : FontWeights.Normal);
+            tb.SetValue(TextBlock.ForegroundProperty, new TemplateBindingExtension(Control.ForegroundProperty));
+            tb.SetValue(TextBlock.TextWrappingProperty, TextWrapping.NoWrap);
+            bd.AppendChild(tb);
+
+            ControlTemplate tmpl = new ControlTemplate(typeof(MenuItem));
+            tmpl.VisualTree = bd;
+
+            if (enabled)
+            {
+                Trigger hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+                hover.Setters.Add(new Setter(Border.BackgroundProperty, BrushRowSelectBg, "ItemBd"));
+                tmpl.Triggers.Add(hover);
+            }
+
+            mi.Template = tmpl;
+            return mi;
         }
     }
 
